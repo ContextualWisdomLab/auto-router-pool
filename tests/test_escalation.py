@@ -58,6 +58,18 @@ class RuntimeLadderTest(unittest.TestCase):
         ladder = esc.runtime_escalation_ladder(tier_map)
         self.assertEqual(ladder, {})
 
+    def test_no_higher_rung_when_next_tier_is_weaker(self):
+        # The next published tier's best rung is no stronger than this tier's
+        # strongest one: the climb cannot express a real upgrade.
+        tier_map = {
+            tiers.T_SIMPLE: [("weak", "xhigh")],
+            tiers.T_CHAT: [("stronger_model", "minimal")],
+        }
+        ladder = esc.runtime_escalation_ladder(tier_map)
+        self.assertEqual(ladder[tiers.T_SIMPLE]["blocked"], "no_higher_rung")
+        # A next tier that does climb keeps the normal handoff.
+        self.assertEqual(ladder[tiers.T_CHAT]["blocked"], "terminal")
+
 
 class ShouldEscalateTest(unittest.TestCase):
     def test_requires_escalation_worthy_failure(self):
@@ -112,13 +124,13 @@ class HistoryTest(unittest.TestCase):
         inputs = esc.solve_inputs(history, resolution_step=1.5)
         # Two quality misses raise the tier's floor by two measured steps.
         self.assertEqual(inputs["floor_bumps"][tiers.T_CHAT], 2)
-        self.assertIn("m1", inputs["cost_multipliers"])
+        self.assertIn("m1@high", inputs["cost_multipliers"])
         # A 429-only history is never excluded and never reported unmeasured.
         only_429 = esc.solve_inputs({
             "m2@low": {"failures": 4, "types": {esc.FailureType.HTTP_429: 4}},
         })
-        self.assertNotIn("m2", only_429["excluded"])
-        self.assertNotIn("m2", only_429["unmeasured"])
+        self.assertNotIn("m2@low", only_429["excluded"])
+        self.assertNotIn("m2@low", only_429["unmeasured"])
 
     def test_no_resolution_step_no_floor(self):
         # Without a measured resolution step a miss never invents a band.
@@ -128,6 +140,56 @@ class HistoryTest(unittest.TestCase):
                         "tier": tiers.T_CHAT},
         })
         self.assertEqual(inputs["floor_bumps"], {})
+
+    def test_solve_inputs_are_per_combination_and_order_free(self):
+        # ADR 0039 excludes the (group, effort) combination that recorded the
+        # failures: one effort's evidence never bars or prices a sibling
+        # effort, whichever order the JSON lists the entries in.
+        history = {
+            "m1@low": {"failures": 1, "types": {esc.FailureType.TIMEOUT: 1},
+                       "successes": 1},
+            "m1@high": {"failures": 2, "types": {esc.FailureType.HTTP_5XX: 2},
+                        "successes": 3},
+        }
+        inputs = esc.solve_inputs(history)
+        self.assertEqual(inputs["excluded"], ["m1@high"])
+        self.assertEqual(inputs["cost_multipliers"],
+                         {"m1@low": 2.0, "m1@high": 3.0})
+        self.assertEqual(inputs["unmeasured"], [])
+
+    def test_unmeasured_is_reported_not_excluded(self):
+        # A combination with no success evidence stays the caller's
+        # measured-rate decision: unmeasured only, never excluded.
+        inputs = esc.solve_inputs({
+            "m2@mid": {"failures": 3, "types": {esc.FailureType.HTTP_5XX: 3}},
+        })
+        self.assertEqual(inputs["excluded"], [])
+        self.assertIn("m2@mid", inputs["unmeasured"])
+
+    def test_floor_bumps_stay_per_tier(self):
+        # The same combination missing quality on two tiers raises each
+        # tier's own floor by its own misses.
+        history = {}
+        esc.record(history, esc.Failure("m1", "high",
+                                        esc.FailureType.QUALITY_MISS,
+                                        tier=tiers.T_CHAT))
+        esc.record(history, esc.Failure("m1", "high",
+                                        esc.FailureType.QUALITY_MISS,
+                                        tier=tiers.T_CODE))
+        inputs = esc.solve_inputs(history, resolution_step=1.0)
+        self.assertEqual(inputs["floor_bumps"],
+                         {tiers.T_CHAT: 1, tiers.T_CODE: 1})
+
+    def test_damaged_history_entries_are_dropped(self):
+        # A malformed entry proves nothing; its valid sibling survives.
+        with tempfile.TemporaryDirectory() as home:
+            (esc.history_path(home)).write_text(
+                '{"m1@high": {"failures": "bad", "types": {}},'
+                ' "m2@low": {"failures": 1, "types": ["http_5xx"]},'
+                ' "m3@mid": {"failures": 2, "types": {"http_5xx": 2}}}',
+                encoding="utf-8")
+            loaded = esc.load_history(home)
+        self.assertEqual(list(loaded), ["m3@mid"])
 
 
 if __name__ == "__main__":

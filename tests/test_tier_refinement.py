@@ -40,16 +40,43 @@ class SubdivideTiersTest(unittest.TestCase):
             {tiers.T_CHAT: [("a", "low"), ("b", "medium")]}, ladders)
         self.assertEqual(len(sub[tiers.T_CHAT]), 1)
 
-    def test_aggregate_index_single_dimension(self):
-        # A single measured dimension uses that dimension's own resolution.
+    def test_weakest_dimension_rung_splits_cells(self):
+        # A dims-only ladder (no aggregate index) measures its rung on the
+        # weakest coordinate: 10.0 vs 12.0 are two distinct rungs, two cells.
         ladders = {
             **ladder("a", "low", None, dims={"code": 10.0, "intel": 10.0}),
             **ladder("b", "low", None, dims={"code": 20.0, "intel": 12.0}),
         }
         sub = tiers.subdivide_tiers({tiers.T_CHAT: [("a", "low"), ("b", "low")]},
                                     ladders)
-        # Cells split on the weakest dimension per member (10.0 vs 12.0).
         self.assertEqual(len(sub[tiers.T_CHAT]), 2)
+
+    def test_dimensions_select_the_measured_axis(self):
+        # The caller's coordinates own the cells: an unrelated coordinate that
+        # differs only when it is counted must not merge or split cells, and
+        # the floors move onto the selected axis alone.
+        ladders = {
+            **ladder("a", "low", None, dims={"code": 10.0, "other": 1.0}),
+            **ladder("b", "low", None, dims={"code": 20.0, "other": 2.0}),
+        }
+        tier = {tiers.T_CHAT: [("a", "low"), ("b", "low")]}
+        with_axis = tiers.subdivide_tiers(tier, ladders, dimensions=["code"])
+        self.assertEqual(len(with_axis[tiers.T_CHAT]), 2)
+        self.assertAlmostEqual(with_axis[tiers.T_CHAT][0]["floor"], 10.0)
+        self.assertAlmostEqual(with_axis[tiers.T_CHAT][1]["floor"], 10.0)
+
+    def test_missing_selected_coordinate_falls_back_to_the_index(self):
+        # A coordinate the entry does not measure is skipped; an entry that
+        # measures none of the selected ones falls back to its aggregate
+        # index, so unrelated dims cannot split cells on their own scale.
+        ladders = {
+            "a": {"low": {"index": 10.0, "dims": {"other": 5.0}}},
+            "b": {"medium": {"index": 10.0, "dims": {"other": 7.0}}},
+        }
+        sub = tiers.subdivide_tiers(
+            {tiers.T_CHAT: [("a", "low"), ("b", "medium")]}, ladders,
+            dimensions=["code"])
+        self.assertEqual(len(sub[tiers.T_CHAT]), 1)
 
 
 class ClassifierInstructionsTest(unittest.TestCase):
@@ -80,6 +107,27 @@ class ClassifierInstructionsTest(unittest.TestCase):
         prompt = config["classification_prompt"]
         self.assertIn(tiers.T_CHAT, prompt)
         self.assertIn("출력은 반드시 게시된 tier 이름 하나만", prompt)
+
+    def test_selection_rules_stay_in_the_published_prompt(self):
+        # ADR 0039 keeps the pre-0039 selection rules: lowest qualifying tier,
+        # no cost-only downgrade, confirmed-result extraction stays light.
+        text = tiers.classifier_instructions(
+            [tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE, tiers.T_OPS,
+             tiers.FRONTIER])
+        self.assertIn("가장 낮은 tier", text)
+        self.assertIn("비용 때문에 낮추지 않습니다", text)
+        self.assertIn("경량 tier를 고릅니다", text)
+
+    def test_boundary_cases_name_only_published_tiers(self):
+        text = tiers.classifier_instructions(
+            [tiers.T_CODE, tiers.T_OPS, tiers.FRONTIER])
+        self.assertIn("CODE가 아닙니다", text)
+        self.assertIn("OPS로 올립니다", text)
+        self.assertIn("FRONTIER입니다", text)
+        # A boundary sentence naming an unpublished tier is withheld with it.
+        without_code = tiers.classifier_instructions([tiers.T_OPS])
+        self.assertNotIn("CODE가 아닙니다", without_code)
+        self.assertIn("OPS로 올립니다", without_code)
 
 
 if __name__ == "__main__":

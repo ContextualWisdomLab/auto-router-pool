@@ -141,12 +141,16 @@ def _rung_rank(effort: str | None) -> int:
 def runtime_escalation_ladder(tier_map: dict) -> dict:
     """Per published task tier, the escalation chain a failed request climbs.
 
-    The chain is ordered weakest to strongest by the taxonomy. Every step is a
-    member the tier (or the next tier up) already publishes, so following the
-    chain needs no configuration change -- LiteLLM's own fallback list and tier
-    handoffs serve it. A tier with no stronger published tier reports
-    ``escalation_blocked: terminal``; a tier whose next step is only a weaker
-    or equal rung reports ``escalation_blocked: no_higher_rung``.
+    The chain is ordered weakest to strongest by the taxonomy -- it is the
+    climb order this planner reports, not a copy of LiteLLM's fallback list,
+    which walks the tier's published order. Every step is a member the tier
+    (or the next tier up) already publishes, so following the chain needs no
+    configuration change; whether the next tier is actually reachable is the
+    published tier handoff's decision, which this report derives from the
+    tier map alone and does not verify. A tier with no stronger published
+    tier reports ``escalation_blocked: terminal``; a tier whose next step is
+    only a weaker or equal rung reports ``escalation_blocked:
+    no_higher_rung``.
 
     Returns ``{tier: {"chain": [(model, effort), ...], "next_tier": name|None,
     "blocked": reason|None}}``. Read-only: nothing here touches the registry.
@@ -162,6 +166,11 @@ def runtime_escalation_ladder(tier_map: dict) -> dict:
             blocked = "terminal"
         elif not entries:
             blocked = "empty_tier"
+        elif not any(
+            _rung_rank(entry[1]) > _rung_rank(chain[-1][1])
+            for entry in (tier_map.get(next_tier) or []) if entry
+        ):
+            blocked = "no_higher_rung"
         out[tier] = {
             "chain": chain,
             "next_tier": next_tier,
@@ -191,8 +200,6 @@ def should_escalate(failure_type: str, *, retry_count: int,
         return False
     if retry_count < min_retries:
         return False
-    if cooldown_active and not upper_tier_available:
-        return False
     return upper_tier_available
 
 
@@ -203,6 +210,21 @@ def should_escalate(failure_type: str, *, retry_count: int,
 HISTORY_FILE = "escalation-failures.json"
 
 
+def _clean_entry(entry: dict) -> dict | None:
+    """Validate a history entry's structure and counts; return entry or None."""
+    if not isinstance(entry, dict):
+        return None
+    failures = entry.get("failures")
+    types = entry.get("types")
+    if not isinstance(failures, int) or isinstance(failures, bool):
+        return None
+    if not isinstance(types, dict) or not all(
+            isinstance(count, int) and not isinstance(count, bool)
+            for count in types.values()):
+        return None
+    return entry
+
+
 def history_path(home: str | os.PathLike) -> Path:
     return Path(home) / HISTORY_FILE
 
@@ -211,15 +233,18 @@ def load_history(home: str | os.PathLike) -> dict:
     """The recorded failure counts, keyed ``group@effort``.
 
     An unreadable or missing file is an empty history: escalation evidence is
-    additive, and a damaged file must not silently bar models the solve
-    otherwise measured as healthy.
+    additive, and a structurally invalid entry is dropped — it proves nothing,
+    and solve_inputs must never see counts it cannot read. Valid sibling
+    entries survive.
     """
     path = history_path(home)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if _clean_entry(v) is not None}
 
 
 def record(history: dict, failure: Failure) -> dict:
@@ -234,6 +259,9 @@ def record(history: dict, failure: Failure) -> dict:
     )
     if failure.tier and not entry.get("tier"):
         entry["tier"] = failure.tier
+    if failure.tier and failure.failure_type == FailureType.QUALITY_MISS:
+        misses = entry.setdefault("misses_by_tier", {})
+        misses[failure.tier] = misses.get(failure.tier, 0) + 1
     return history
 
 
@@ -264,24 +292,29 @@ def solve_inputs(history: dict, *, resolution_step: float | None = None,
     Returns::
 
         {
-          "floor_bumps": {tier: steps},          # quality floors to raise
-          "cost_multipliers": {group: factor},   # expected-cost inflation
-          "excluded": [group],                   # never answered, measured
-          "unmeasured": [group],                 # failures with no success data
+          "floor_bumps": {tier: steps},            # quality floors to raise
+          "cost_multipliers": {"group@effort": factor},  # cost inflation
+          "excluded": ["group@effort"],            # measured as never answering
+          "unmeasured": ["group@effort"],          # failures, no success data
         }
 
-    A (group, effort) entry whose recorded failures are all escalation-worthy
-    and whose successes the caller did not supply are reported under
-    ``unmeasured``; the caller decides exclusion from its own success data,
-    the same rule the pool-wide reliability pass follows.
+    Results are per ``(group, effort)`` combination, never per group: the
+    ADR 0039 refresh path excludes the combination that recorded the failures,
+    so one effort's evidence neither bars nor prices its sibling efforts and
+    JSON item order cannot change the outcome. A combination whose recorded
+    failures are all escalation-worthy and whose successes the caller did not
+    supply is reported under ``unmeasured``; the caller decides exclusion from
+    its own success data, the same rule the pool-wide reliability pass follows.
+    Exclusion needs the caller's success evidence: a combination that answered
+    and still escalated twice or more leaves the next solve's candidate set,
+    while an unmeasured one stays only a report.
     """
     floor_bumps: dict[str, int] = {}
     multipliers: dict[str, float] = {}
     excluded: list[str] = []
     for key, entry in (history or {}).items():
-        if not isinstance(entry, dict):
+        if _clean_entry(entry) is None:
             continue
-        group = key.split("@", 1)[0]
         types: dict = entry.get("types") or {}
         misses = int(types.get(FailureType.QUALITY_MISS, 0))
         # Only escalation-worthy failures inflate cost or exclude a candidate:
@@ -291,23 +324,33 @@ def solve_inputs(history: dict, *, resolution_step: float | None = None,
         total = int(entry.get("failures") or 0)
         if not total:
             continue
-        if misses:
-            tier = entry.get("tier")
-            if tier and resolution_step is not None:
-                # One measured resolution step per recorded miss band: the
-                # roster proves the step, the miss proves the demand.
-                steps = misses if quality_miss_share is None else max(
-                    1, int(round(misses * quality_miss_share)))
+        # Quality misses raise the recorded tier's floor by one measured
+        # resolution step per miss: the roster proves the step, the miss
+        # proves the demand. A history that records per-tier misses keeps
+        # them separate; an older flat entry attributes its misses to the
+        # one tier it recorded.
+        by_tier = entry.get("misses_by_tier")
+        if isinstance(by_tier, dict) and by_tier:
+            per_tier = {tier: count for tier, count in by_tier.items()
+                        if isinstance(tier, str)
+                        and isinstance(count, int)
+                        and not isinstance(count, bool)}
+        elif misses and entry.get("tier"):
+            per_tier = {entry["tier"]: misses}
+        else:
+            per_tier = {}
+        if per_tier and resolution_step is not None:
+            for tier, count in per_tier.items():
+                steps = count if quality_miss_share is None else max(
+                    1, int(round(count * quality_miss_share)))
                 floor_bumps[tier] = floor_bumps.get(tier, 0) + steps
-        if group in multipliers:
-            continue
         # Cost inflation is the expected-cost view of the same fact the
         # reliability pass prices: paying run price for a call that did not
         # answer. Measured failures with no success evidence are unmeasured,
         # not infinite; exclusion stays the caller's measured-rate decision.
-        multipliers[group] = 1.0 + escalating_total  # bounded by the caller's cap
-        if escalating_total >= 2:
-            excluded.append(group)
+        multipliers[key] = 1.0 + escalating_total  # bounded by the caller's cap
+        if escalating_total >= 2 and entry.get("successes") is not None:
+            excluded.append(key)
     return {
         "floor_bumps": floor_bumps,
         "cost_multipliers": multipliers,
@@ -317,13 +360,13 @@ def solve_inputs(history: dict, *, resolution_step: float | None = None,
 
 
 def _unmeasured_groups(history: dict) -> set:
-    """Groups whose recorded escalations carry no success evidence."""
+    """Combinations whose recorded escalations carry no success evidence."""
     groups = set()
     for key, entry in (history or {}).items():
-        if not isinstance(entry, dict):
+        if _clean_entry(entry) is None:
             continue
         types = entry.get("types") or {}
         dominant = max(types.items(), key=lambda item: item[1])[0] if types else ""
         if escalates(dominant) and entry.get("successes") is None:
-            groups.add(key.split("@", 1)[0])
+            groups.add(key)
     return groups

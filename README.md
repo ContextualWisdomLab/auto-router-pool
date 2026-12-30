@@ -754,18 +754,24 @@ direction is the taxonomy's quality order, weakest to strongest, and media
 tiers never climb to text. Nothing about a deployment is rewritten at request
 time: `escalation.runtime_escalation_ladder` derives, read-only, the chain a
 failed request would follow from the published tier map and reports where the
-published graph cannot express the climb (`terminal`, `empty_tier`).
+published graph cannot express the climb (`terminal`, `empty_tier`,
+`no_higher_rung`).
 
-**The refresh path feeds failure history into the next solve.** Per-tick
-failures are recorded as `group@effort` counts in
-`<home>/escalation-failures.json` and compiled by `escalation.solve_inputs`
-into inputs of the *same* linear program, never a post-filter: quality misses
-raise the tier's quality floor by one measured `assign.resolution` step per
-recorded miss (never when the resolution itself is unmeasured), escalation-worthy
-failures inflate the expected run cost the objective already charges, and a
-combination measured as escalating twice or more leaves the next solve's
-candidate set. A 429 and a structural 4xx never exclude a model on their own:
-the cooldown and the repair passes own those.
+**The refresh path feeds failure history into the next solve.** The
+instrumentation hook that records per-tick failures into
+`<home>/escalation-failures.json` is not yet implemented; `load_history`,
+`solve_inputs`, and `subdivide_tiers` are planning helpers that do not yet run
+in the cron path. When the hook is added, per-tick failures will be recorded as
+`group@effort` counts and compiled by `escalation.solve_inputs` into inputs of
+the *same* linear program, never a post-filter: quality misses raise the tier's
+quality floor by one measured `assign.resolution` step per recorded miss
+(never when the resolution itself is unmeasured), escalation-worthy failures
+inflate the expected run cost the objective already charges, and a combination
+measured as escalating twice or more leaves the next solve's candidate set. A
+429 and a structural 4xx never exclude a model on their own: the cooldown and
+the repair passes own those. The `tier_refinement` report from
+`subdivide_tiers` is also not yet emitted in the run report; both the solve
+input wiring and the report wiring remain future work.
 
 ### Escalation criteria
 

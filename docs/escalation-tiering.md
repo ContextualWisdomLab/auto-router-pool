@@ -30,7 +30,9 @@ instructions를 실제 구현 수준으로 쓰고, (4) 승급 판단 기준을 �
 3. 배포 설정(reasoning_effort, rpm/tpm, fallbacks)은 승급을 위해 런타임에
    변경하지 않는다. 배포가 게시한 것만 사용한다 — `escalation.runtime_escalation_ladder`
    는 게시된 tier map에서 각 tier의 승급 체인을 읽기 전용으로 파생하고,
-   표현 불가능한 승급(더 강한 게시 tier가 없음)을 보고한다.
+   표현 불가능한 승급(`terminal`: 더 강한 게시 tier가 없음, `empty_tier`:
+   게시 멤버가 없음, `no_higher_rung`: 다음 tier의 가장 강한 rung이 자기
+   tier의 최강 rung보다 세지 않음)을 보고한다.
 
 ### 풀 갱신 경로 (cron run)
 
@@ -40,14 +42,19 @@ instructions를 실제 구현 수준으로 쓰고, (4) 승급 판단 기준을 �
   (group@effort) 실패 횟수를 solve 입력으로 컴파일한다 (`escalation.solve_inputs`):
   - QUALITY_MISS 횟수만큼 해당 tier의 품질 floor를 측정된 resolution step 만큼
     올린다 (`assign.resolution`). resolution을 모르면 floor를 올리지 않는다 —
-    측정 없는 밴드는 만들지 않는다.
+    측정 없는 밴드는 만들지 않는다. 같은 (group, effort)가 여러 tier에서
+    기록되면 tier별 횟수가 보존되고(`misses_by_tier`) 각 tier의 floor는 자기
+    횟수만큼 오른다.
   - 승급 대상(escalation-worthy) 실패 횟수만큼 기대 비용에 승수를 건가한다
     (reliability rate와 같은 취급). 429·4xx는 비용 승수에 넣지 않는다 —
     cooldown과 수리의 대상이다.
-  - 승급 대상 실패가 2회 이상이면 그 조합을 다음 solve의 unavailable로
-    넘긴다. 성공 증거가 없는 조합은 unmeasured로 보고하고 명시적 제외
-    판단은 caller(measured-rate 경로)에 남긴다.
-- 이 파일은 additive evidence다. 손상되거나 없으면 빈 history로 읽는다.
+  - 승급 대상 실패가 2회 이상이면 그 조합(group@effort)을 다음 solve의
+    unavailable로 넘긴다 — group 전체가 아니라 실패를 기록한 조합만이다.
+    성공 증거가 없는 조합은 unmeasured로만 보고하고 명시적 제외 판단은
+    caller(measured-rate 경로)에 남긴다.
+- 이 파일은 additive evidence다. 손상되거나 없으면 빈 history로 읽는다 —
+  구조적으로 깨진 항목 하나는 증거가 없으므로 버려지고, 유효한 형제 항목은
+  살아 남는다.
 
 ## 결정 2 — 승급 판정 기준 (hit/miss 정의)
 
@@ -128,6 +135,9 @@ instructions를 실제 구현 수준으로 쓰고, (4) 승급 판단 기준을 �
 - `escalation-failures.json`을 실제로 채우는 계측 hook은 이 PR에 없다.
   LiteLLM spend log에서 실패 유형을 컴파일하는 단계(`spend_logs`와 유사한
   scanner)가 필요하다. 지금은 파일 형식과 solve_inputs만 고정했다.
+  `load_history`·`solve_inputs`·`subdivide_tiers`는 계획용 helper다 — 아직
+  cron 갱신 경로에서 호출되지 않고, solve 입력 연결과 run report의
+  `tier_refinement` 연결도 남은 작업이다.
 - 품질 miss judge의 실행 로그 수집도 별도 작업이다.
 - subdivide_tiers는 게시하지 않는다. 게시하려면 tier 수·LiteLLM 계약·
   `contract_errors` 검증이 함께 갱신돼야 한다.

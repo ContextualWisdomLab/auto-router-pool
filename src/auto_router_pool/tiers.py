@@ -2892,6 +2892,12 @@ def subdivide_tiers(tier_map: dict, ladders: dict, dimensions=None) -> dict:
     beneath it would be a written-down band. A member with no measured rung
     yields no cell and no floor.
 
+    ``dimensions`` restricts the coordinates each cell is derived from: when
+    given, only those coordinates measure a rung, so an unrelated coordinate
+    cannot merge or split cells or move a floor. Coordinates measured on
+    different scales must not be mixed in one call -- sub-cells live on one
+    measured axis per call, never on a minimum across axes of different units.
+
     Read-only planning evidence (``tier_refinement`` in the run report): the
     engine accepts at most eight tiers, so the split is published only where
     the router's tier count still has room and the cell boundary is measured.
@@ -2903,7 +2909,9 @@ def subdivide_tiers(tier_map: dict, ladders: dict, dimensions=None) -> dict:
         entry = variants.get(effort) or {}
         dims = entry.get("dims") or {}
         if dims:
-            return min(dims[d] for d in dims)
+            selected = [dims[d] for d in (dimensions or dims) if d in dims]
+            if selected:
+                return min(selected)
         return entry.get("index")
 
     out: dict = {}
@@ -2955,6 +2963,24 @@ _OUTPUT_FORMAT = (
     "새 이름을 덧붙이지 않습니다. 게시된 tier 목록에 없는 이름은 오답입니다."
 )
 
+# Selection rules the classifier prompt carried before ADR 0039 (its 결정 4
+# keeps them): quality first, no cost-only downgrade, and confirmed-result
+# extraction stays light even after a hard previous turn.
+_SELECTION_RULES = (
+    "요구 품질과 완료 조건을 충족하는 가장 낮은 tier를 고르되, 해결되지 않은 복잡한 판단을 "
+    "비용 때문에 낮추지 않습니다. 이전 작업이 어려웠더라도 현재 요청이 확정된 결과의 추출·"
+    "정리·형식 변환이면 경량 tier를 고릅니다. 분류가 겹치는 경우에만 정의에 '낮은 effort'가 "
+    "표시된 tier를 고릅니다."
+)
+
+# ADR 0039 결정 4의 경계 사례. Each sentence names tiers it needs; a sentence is
+# emitted only when every tier it names is published.
+_BOUNDARY_CASES = (
+    (T_CODE, "완료 조건이 코드 도구 없이 끝나는 단순 작업은 CODE가 아닙니다."),
+    (T_OPS, "미확정 기술 선택·구조 변경은 OPS로 올립니다."),
+    (FRONTIER, "출시 범위 판단은 FRONTIER입니다."),
+)
+
 
 def classifier_instructions(published, fallback: str | None = None,
                             definitions: dict | None = None) -> str:
@@ -2969,11 +2995,16 @@ def classifier_instructions(published, fallback: str | None = None,
     lines = [
         "요청을 정확히 하나의 tier로 분류하는 것이 이 작업의 전부입니다.",
         _SIGNALS,
+        _SELECTION_RULES,
         "판정 기준:",
     ]
     for tier in present:
         definition = (definitions or {}).get(tier)
         lines.append(f"- {tier}: {definition}" if definition else f"- {tier}")
+    published_set = set(present)
+    for tier, sentence in _BOUNDARY_CASES:
+        if tier in published_set:
+            lines.append(sentence)
     lines.append(_OUTPUT_FORMAT)
     if fallback and fallback in set(published):
         if "가" <= fallback[-1:] <= "힣":
