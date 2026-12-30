@@ -504,3 +504,122 @@ def fallback_shares(days: int = 7, runner=subprocess.run):
             out[model] = min(1.0, max(0.0, fallback / total))
             out[model.rsplit("/", 1)[-1]] = out[model]
     return out or None
+
+
+RUNAWAY_MIN_COMPLETION = 8192
+RUNAWAY_CAP_VALUES = (8192, 16384, 32768, 65536, 131072)
+
+
+def is_runaway_row(completion_tokens, reasoning_tokens) -> bool:
+    """Whether one successful row shows the reasoning-runaway shape.
+
+    SpendLogs carries no ``finish_reason`` and no requested ``max_tokens``
+    for the serving group (checked 2026-12-30 over 84,595 successful rows
+    from the prior 2 days: neither field appears in ``metadata`` or
+    ``response``), so truncation is read from two proxies:
+
+    - all-reasoning output: at least ``RUNAWAY_MIN_COMPLETION`` completion
+      tokens and reasoning tokens covering all of them, so the model
+      thought until it stopped and answered nothing; and
+    - exact power-of-two cap pile-up: completion tokens landing exactly
+      on a common client/provider cap. 16384 is not the incident model's
+      own output limit (its catalogue ``max_output_tokens`` is 65536);
+      it is the cap the request path imposed, and landing on it exactly,
+      repeatedly, is truncation whoever set it.
+
+    A normal long answer is neither: 57,874 completion tokens with 1,000
+    reasoning tokens is long generation, not a loop, and a fixed
+    ``completion_tokens >= 16384`` rule would have condemned it (that
+    group ran 5.41% past 16384 over 7 days with no cap pile-up).
+    ``DB_RUNAWAY_SCRIPT`` mirrors this predicate in SQL.
+    """
+    try:
+        completion = int(completion_tokens or 0)
+    except (TypeError, ValueError):
+        return False
+    if completion < RUNAWAY_MIN_COMPLETION:
+        return False
+    if completion in RUNAWAY_CAP_VALUES:
+        return True
+    try:
+        reasoning = int(reasoning_tokens or 0)
+    except (TypeError, ValueError):
+        return False
+    return reasoning >= completion
+
+
+DB_RUNAWAY_SCRIPT = r'''
+import json, os, sys, time
+from urllib.parse import urlsplit, urlunsplit
+import psycopg
+days = int(sys.argv[1])
+u = urlsplit(os.environ["DATABASE_URL"])
+reasoning = (
+    "CASE WHEN metadata->'usage_object'->'completion_tokens_details'"
+    "->>'reasoning_tokens' ~ '^[0-9]+$' "
+    "THEN (metadata->'usage_object'->'completion_tokens_details'"
+    "->>'reasoning_tokens')::bigint ELSE 0 END"
+)
+runaway = (
+    "(COALESCE(completion_tokens, 0) IN (8192, 16384, 32768, 65536, 131072) "
+    "OR (COALESCE(completion_tokens, 0) >= 8192 AND " + reasoning +
+    " >= completion_tokens))"
+)
+sql = (
+    "SELECT model_group, COUNT(*), "
+    "COUNT(*) FILTER (WHERE " + runaway + ") "
+    'FROM "LiteLLM_SpendLogs" '
+    'WHERE "startTime" AT TIME ZONE $$UTC$$ >= '
+    "CURRENT_TIMESTAMP - make_interval(days => %s) "
+    "AND status IN ('success', 'successful') "
+    "AND model_group IS NOT NULL AND model_group <> '' "
+    "GROUP BY model_group"
+)
+with psycopg.connect(
+    urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+    connect_timeout=5,
+    prepare_threshold=None,
+    autocommit=True,
+    options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+) as conn:
+    rows = conn.execute(sql, [days]).fetchall()
+print(json.dumps([
+    {"model_group": r[0], "n": int(r[1] or 0), "runaway": int(r[2] or 0)}
+    for r in rows
+]))
+'''
+
+
+def terminal_runaway(days: int = 7, runner=subprocess.run):
+    """``{model_group: {n, runaway}}`` successful-row counts, or ``None``.
+
+    Aggregated in PostgreSQL over ``days`` so no row limit truncates a
+    busy window. ``runaway`` counts rows matching ``is_runaway_row``.
+    ``None`` means the read failed: unmeasured, and the caller must not
+    treat absence of failure evidence as qualification (ADR 0039).
+    """
+    try:
+        completed = runner(
+            ["docker", "exec", "-i", litellm_container(), "python", "-",
+             str(int(days))],
+            input=DB_RUNAWAY_SCRIPT, text=True, capture_output=True,
+            timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        rows = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("model_group"):
+            continue
+        out[str(row["model_group"])] = {
+            "n": int(row.get("n") or 0),
+            "runaway": int(row.get("runaway") or 0),
+        }
+    return out
