@@ -787,7 +787,7 @@ def reconcile_pending_removals(
     affected = list(pending.values())
     try:
         response = readback if readback is not None else client.get("/model/info")
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, json.JSONDecodeError):
         return [{"error": "removal_readback_unavailable", "affected": affected}]
     present = registry_ids(response)
     if present is None:
@@ -1581,7 +1581,10 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
             if removed.get("action") == "removed":
                 try:
                     readback = client.get("/model/info")
-                except (OSError, RuntimeError):
+                except (OSError, RuntimeError, json.JSONDecodeError):
+                    # Malformed JSON is an unavailable readback, not a
+                    # reason to abort the run: the pending removal intent
+                    # stays for reconciliation.
                     readback = None
                 present = registry_ids(readback)
                 if present is None:

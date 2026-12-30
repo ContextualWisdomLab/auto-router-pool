@@ -947,7 +947,8 @@ class RemovalTest(unittest.TestCase):
             self.assertEqual(catalog.load_removed(home)["gone"]["at"], first)
 
     def test_a_failed_discovery_readback_is_reported_not_raised(self):
-        for failure in (OSError("down"), {"error_status": 503}, {"data": []}):
+        for failure in (OSError("down"), json.JSONDecodeError("bad", "x", 0),
+                        {"error_status": 503}, {"data": []}):
             with self.subTest(failure=repr(failure)), \
                     tempfile.TemporaryDirectory() as directory:
                 class Gone(FakeClient):
