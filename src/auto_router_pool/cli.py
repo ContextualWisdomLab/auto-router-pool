@@ -1122,6 +1122,77 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
     return provider_risk_shadow.append_record(home, record)
 
 
+
+def record_factor_model_shadow(candidates, home) -> dict:
+    """Append one factor-model shadow record; never an allocation input.
+
+    Equated dimension percentiles per model/effort rung are rank-normalised
+    and fit with a one-factor model and a general-plus-instruction model
+    (factor_model.py, ADR 0040).  Eta, its posterior standard deviation,
+    coefficients, fit indices, and the Vuong comparison are recorded beside
+    the operating dimension floors, which remain the only admission rule.
+    An unchanged input hash skips the refit so a five-minute tick does not
+    re-estimate an identical measurement model.
+    """
+    import hashlib as _hashlib
+    import json as _json
+    import math as _math
+
+    from scipy.stats import norm as _norm
+
+    from . import factor_model
+
+    dimensions = tuple(TASK_DIMENSIONS)
+    rows, labels = [], []
+    for name in sorted(candidates or {}):
+        for effort in sorted(candidates[name] or {}):
+            dims = (candidates[name][effort] or {}).get("dims") or {}
+            if not dims:
+                continue
+            row = {}
+            for dimension in dimensions:
+                value = dims.get(dimension)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    percentile = min(max(float(value) / 100.0, 0.001), 0.999)
+                    row[dimension] = float(_norm.ppf(percentile))
+                else:
+                    row[dimension] = None
+            if sum(v is not None for v in row.values()) >= 2:
+                rows.append(row)
+                labels.append(f"{name}|{effort}")
+    if len(rows) < 30:
+        return {"recorded": 0, "error": "too_few_rungs", "rows": len(rows)}
+    digest = _hashlib.sha256(
+        _json.dumps(rows, sort_keys=True).encode()).hexdigest()
+    path = Path(home) / factor_model.SHADOW_FILENAME
+    if path.exists():
+        try:
+            last = path.read_bytes().rstrip().splitlines()[-1]
+            if _json.loads(last).get("input_sha256") == digest:
+                return {"recorded": 0, "skipped": "input_unchanged", "rows": len(rows)}
+        except Exception:  # noqa: BLE001 - a torn last line refits, never blocks
+            pass
+    models = {
+        "general": {"general": list(dimensions)},
+        "general_plus_instruction": {
+            "general": [d for d in dimensions if d != "instruction"],
+            "instruction": ["instruction"],
+        },
+    }
+    record = factor_model.shadow_record(rows, labels, models)
+    record["input_sha256"] = digest
+    record["ctc_m1"] = factor_model.ctc_m1_spec(
+        {d: (d, "artificial_analysis") for d in dimensions},
+        reference_method="artificial_analysis",
+    ).identification_note
+    result = factor_model.append_shadow_record(Path(home), record)
+    result["comparisons"] = {
+        name: comparison["verdict"]
+        for name, comparison in record["comparisons"].items()
+    }
+    return result
+
+
 def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
     """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
     obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
@@ -3142,6 +3213,16 @@ def _run_locked(args, settings: Settings) -> int:
         provider_risk_shadow_report = {
             "recorded": 0, "error": type(error).__name__,
         }
+    # Shadow factor model over equated dimension indices (ADR 0040):
+    # recorded beside the dimension floors, never passed to allocation.
+    try:
+        factor_model_shadow_report = record_factor_model_shadow(
+            candidates, settings.home,
+        )
+    except Exception as error:  # noqa: BLE001 - shadow evidence, not allocation
+        factor_model_shadow_report = {
+            "recorded": 0, "error": type(error).__name__,
+        }
     # Free deployments are governed by their unmeasured free quota. The free
     # set is read before the role program, not after it, so an unmeasured
     # free model cannot win every role at multiplier 1 and only then be
@@ -4325,6 +4406,7 @@ def _run_locked(args, settings: Settings) -> int:
         # Graded provider-risk shadow record appended this tick; the binary
         # reading above remains the only allocation input (ADR 0037).
         "provider_risk_shadow": provider_risk_shadow_report,
+        "factor_model_shadow": factor_model_shadow_report,
         # Deterministic receipts: the plan diff against the previous compiled
         # tick, per-role slack and feasibility, each tier's admission reasons,
         # and the authority behind every price in the plan.
