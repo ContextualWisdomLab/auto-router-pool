@@ -581,6 +581,28 @@ def fit_factor_model(
             missing=int(np.sum(np.isnan(data[:, j]))),
             fixed=fixed,
         ))
+        # Cross-loadings (the CTC(M-1) method factor) are coefficients too;
+        # leaving them out of the table hides the method specificity the
+        # model was fit to estimate.
+        for extra in spec.cross.get(name, ()):
+            cross_loading = float(lam[j, spec.factors.index(extra)])
+            coefficients.append(Coefficient(
+                indicator=name,
+                factor=extra,
+                loading=cross_loading,
+                loading_se=se_by_name.get(f"cross_loading:{name}|{extra}"),
+                standardized_loading=(
+                    cross_loading / math.sqrt(sigma[j, j])
+                    if sigma[j, j] > 0 else 0.0),
+                intercept=float(nu[j]),
+                intercept_se=se_by_name.get(f"intercept:{name}"),
+                residual_variance=residual,
+                residual_variance_se=None,
+                observed=int(np.sum(~np.isnan(data[:, j]))),
+                missing=int(np.sum(np.isnan(data[:, j]))),
+                fixed="cross-loading (method factor)" if extra not in spec.single
+                else "single cross-loading: fixed to 1 (assumption, not estimated)",
+            ))
 
     # Fit indices against the saturated and independence models, both FIML.
     saturated = _saturated(data, patterns)
@@ -971,19 +993,29 @@ SHADOW_FILENAME = "factor-model-shadow.jsonl"
 def shadow_record(
     rows: Sequence[Mapping[str, object]],
     labels: Sequence[str],
-    models: Mapping[str, Mapping[str, Sequence[str]]],
+    models: Mapping[str, object],
     *,
     missing_mechanism: str = "MAR",
 ) -> dict:
     """Fit each candidate model, compare them, and build a shadow record.
 
+    A model value is either a plain factor -> indicators mapping or a dict
+    with ``model`` plus optional ``cross_loadings`` and
+    ``fixed_correlations`` (the CTC(M-1) method factor enters that way).
+
     Evidence only: the record is appended beside the operating rules and is
     never passed to allocation or tier floors.
     """
-    fits = {
-        name: fit_factor_model(rows, spec, missing_mechanism=missing_mechanism)
-        for name, spec in models.items()
-    }
+    fits = {}
+    for name, spec in models.items():
+        if isinstance(spec, Mapping) and "model" in spec:
+            fits[name] = fit_factor_model(
+                rows, spec["model"], missing_mechanism=missing_mechanism,
+                cross_loadings=spec.get("cross_loadings"),
+                fixed_correlations=spec.get("fixed_correlations"))
+        else:
+            fits[name] = fit_factor_model(
+                rows, spec, missing_mechanism=missing_mechanism)
     names = list(fits)
     comparisons = {}
     for i, name_a in enumerate(names):
@@ -1026,15 +1058,23 @@ def append_shadow_record(home: Path, record: dict) -> dict:
 class CtcM1Spec:
     """Eid (2000) CTC(M-1) specification and its identification verdict.
 
-    Traits are the constructs, methods are the measurement sources.  One
-    method is the reference (comparison standard): its indicators define the
-    trait factors, and each remaining method gets one method factor indicated
-    by that method's indicators across traits, uncorrelated with the trait
-    factors.  With a single method there are M-1 = 0 method factors and
-    method specificity is not identified; that is the current benchmark
-    structure, where each dimension has exactly one Artificial Analysis
-    indicator.  Identification needs at least two methods for at least two
-    traits, so each method factor is indicated by at least two indicators.
+    Traits are the constructs.  A method is a measurement procedure, not
+    necessarily an explicit reporting source: task format, item wording,
+    response scale, scoring rule, harness, and reporter can each define the
+    procedure bundle whose shared deviation from the reference procedure is
+    the method factor (Eid, 2000; Saris & Gallhofer, 2014).  One method is
+    the reference (comparison standard): its indicators define the trait
+    factors, and each remaining method gets one method factor indicated by
+    that method's indicators across traits, uncorrelated with the trait
+    factors.  With a single method in the input there are M-1 = 0 method
+    factors and method specificity is not identified; that is a property of
+    the input assembled, not of the benchmark structure, which carries other
+    benchmark tasks and external boards beside the reference indicators.
+    Identification needs the trait-by-method cells to cross: at least three
+    traits with two methods (or two traits with three methods), and rows in
+    which both methods are observed, or the method covariance is never
+    observed and identification rests on a population-equivalence assumption
+    instead of the data.
     """
 
     reference_method: str
@@ -1101,10 +1141,11 @@ def ctc_m1_spec(
     if len(methods) < 2:
         identified = False
         note = (
-            "single method: M-1 = 0 method factors; trait variance and method "
-            "specificity are not separately identified. Add a second method "
-            "for at least two traits (e.g., an external benchmark board "
-            "beside Artificial Analysis) before estimating method factors."
+            "single method in the input: M-1 = 0 method factors; trait "
+            "variance and method specificity are not separately identified. "
+            "Assemble a second method (another benchmark task, an external "
+            "board, a different harness or reporter) for at least three "
+            "traits before estimating method factors."
         )
     elif any(len(per_method_traits[m]) < 2 for m in methods if m != reference_method):
         identified = False

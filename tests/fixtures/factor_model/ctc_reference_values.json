@@ -1,0 +1,557 @@
+{
+ "provenance": {
+  "r_version": "R version 4.6.2 (2026-10-29)",
+  "lavaan": "0.7.4",
+  "nonnest2": "0.5.9",
+  "input_sha256": "1b0cee9824827688219b33d0ef26026db420ba524b575904ef0a0485db68aa6e",
+  "command": "Rscript tests/fixtures/factor_model/ctc_reference.R"
+ },
+ "coefficients": {
+  "trait_only": [
+   {
+    "lhs": "code",
+    "op": "=~",
+    "rhs": "code_aa",
+    "est": 0.6812767508,
+    "se": 0.0481668966,
+    "std_all": 0.6803559224
+   },
+   {
+    "lhs": "code",
+    "op": "=~",
+    "rhs": "code_other",
+    "est": 1.0662046778,
+    "se": 0.0461464736,
+    "std_all": 1.0481578556
+   },
+   {
+    "lhs": "science",
+    "op": "=~",
+    "rhs": "science_aa",
+    "est": 0.6855542577,
+    "se": 0.0495997951,
+    "std_all": 0.6733571151
+   },
+   {
+    "lhs": "science",
+    "op": "=~",
+    "rhs": "science_other",
+    "est": 1.0721893487,
+    "se": 0.0464892424,
+    "std_all": 1.0760083719
+   },
+   {
+    "lhs": "reasoning",
+    "op": "=~",
+    "rhs": "reasoning_aa",
+    "est": 0.6478203939,
+    "se": 0.0474504972,
+    "std_all": 0.6624673426
+   },
+   {
+    "lhs": "reasoning",
+    "op": "=~",
+    "rhs": "reasoning_other",
+    "est": 1.1127951527,
+    "se": 0.0474979571,
+    "std_all": 1.0774787874
+   },
+   {
+    "lhs": "code_aa",
+    "op": "~~",
+    "rhs": "code_aa",
+    "est": 0.5385707226,
+    "se": 0.0466985726,
+    "std_all": 0.5371158188
+   },
+   {
+    "lhs": "code_other",
+    "op": "~~",
+    "rhs": "code_other",
+    "est": -0.1020606537,
+    "se": 0.0665882994,
+    "std_all": -0.0986348903
+   },
+   {
+    "lhs": "science_aa",
+    "op": "~~",
+    "rhs": "science_aa",
+    "est": 0.5665713309,
+    "se": 0.0496255648,
+    "std_all": 0.5465901955
+   },
+   {
+    "lhs": "science_other",
+    "op": "~~",
+    "rhs": "science_other",
+    "est": -0.1566759031,
+    "se": 0.0724864396,
+    "std_all": -0.1577940164
+   },
+   {
+    "lhs": "reasoning_aa",
+    "op": "~~",
+    "rhs": "reasoning_aa",
+    "est": 0.5365981923,
+    "se": 0.045681076,
+    "std_all": 0.5611370199
+   },
+   {
+    "lhs": "reasoning_other",
+    "op": "~~",
+    "rhs": "reasoning_other",
+    "est": -0.171685021,
+    "se": 0.0760335068,
+    "std_all": -0.1609605373
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "code",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "science",
+    "op": "~~",
+    "rhs": "science",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "reasoning",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "science",
+    "est": 0.5786646538,
+    "se": 0.0450937262,
+    "std_all": 0.5786646538
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 0.600980457,
+    "se": 0.0447523767,
+    "std_all": 0.600980457
+   },
+   {
+    "lhs": "science",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 0.5724923538,
+    "se": 0.0458439664,
+    "std_all": 0.5724923538
+   },
+   {
+    "lhs": "code_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": -0.0430842419,
+    "se": 0.0500676726,
+    "std_all": -0.0430260083
+   },
+   {
+    "lhs": "code_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0313826391,
+    "se": 0.0508608828,
+    "std_all": 0.0308514494
+   },
+   {
+    "lhs": "science_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0615403511,
+    "se": 0.0509056964,
+    "std_all": 0.0604454466
+   },
+   {
+    "lhs": "science_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0633345632,
+    "se": 0.0498225375,
+    "std_all": 0.0635601541
+   },
+   {
+    "lhs": "reasoning_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0309074788,
+    "se": 0.0488945154,
+    "std_all": 0.031606284
+   },
+   {
+    "lhs": "reasoning_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0455000271,
+    "se": 0.0516388427,
+    "std_all": 0.0440560097
+   },
+   {
+    "lhs": "code",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "science",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "reasoning",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   }
+  ],
+  "ctc_m1": [
+   {
+    "lhs": "code",
+    "op": "=~",
+    "rhs": "code_aa",
+    "est": 0.9080875828,
+    "se": 0.0444671231,
+    "std_all": 0.9068602153
+   },
+   {
+    "lhs": "code",
+    "op": "=~",
+    "rhs": "code_other",
+    "est": 0.7925299252,
+    "se": 0.0476420914,
+    "std_all": 0.7818754334
+   },
+   {
+    "lhs": "science",
+    "op": "=~",
+    "rhs": "science_aa",
+    "est": 0.9337997053,
+    "se": 0.0447474188,
+    "std_all": 0.9171857326
+   },
+   {
+    "lhs": "science",
+    "op": "=~",
+    "rhs": "science_other",
+    "est": 0.8004950367,
+    "se": 0.0466316706,
+    "std_all": 0.797690415
+   },
+   {
+    "lhs": "reasoning",
+    "op": "=~",
+    "rhs": "reasoning_aa",
+    "est": 0.850905327,
+    "se": 0.0436610616,
+    "std_all": 0.8701439953
+   },
+   {
+    "lhs": "reasoning",
+    "op": "=~",
+    "rhs": "reasoning_other",
+    "est": 0.8391924665,
+    "se": 0.0477027535,
+    "std_all": 0.8152594366
+   },
+   {
+    "lhs": "method",
+    "op": "=~",
+    "rhs": "code_other",
+    "est": 0.5302148353,
+    "se": 0.035311551,
+    "std_all": 0.5230868147
+   },
+   {
+    "lhs": "method",
+    "op": "=~",
+    "rhs": "science_other",
+    "est": 0.5073455266,
+    "se": 0.0343489167,
+    "std_all": 0.5055679862
+   },
+   {
+    "lhs": "method",
+    "op": "=~",
+    "rhs": "reasoning_other",
+    "est": 0.5280956243,
+    "se": 0.0351759875,
+    "std_all": 0.5130348023
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "method",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "science",
+    "op": "~~",
+    "rhs": "method",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "reasoning",
+    "op": "~~",
+    "rhs": "method",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "code_aa",
+    "op": "~~",
+    "rhs": "code_aa",
+    "est": 0.1780856241,
+    "se": 0.042570092,
+    "std_all": 0.1776045498
+   },
+   {
+    "lhs": "code_other",
+    "op": "~~",
+    "rhs": "code_other",
+    "est": 0.1182079179,
+    "se": 0.030395017,
+    "std_all": 0.115050991
+   },
+   {
+    "lhs": "science_aa",
+    "op": "~~",
+    "rhs": "science_aa",
+    "est": 0.1645743835,
+    "se": 0.0433888247,
+    "std_all": 0.1587703319
+   },
+   {
+    "lhs": "science_other",
+    "op": "~~",
+    "rhs": "science_other",
+    "est": 0.1088524297,
+    "se": 0.0292816128,
+    "std_all": 0.1080910132
+   },
+   {
+    "lhs": "reasoning_aa",
+    "op": "~~",
+    "rhs": "reasoning_aa",
+    "est": 0.2322294609,
+    "se": 0.0385741509,
+    "std_all": 0.2428494275
+   },
+   {
+    "lhs": "reasoning_other",
+    "op": "~~",
+    "rhs": "reasoning_other",
+    "est": 0.076445482,
+    "se": 0.0322407349,
+    "std_all": 0.0721473426
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "code",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "science",
+    "op": "~~",
+    "rhs": "science",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "reasoning",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "method",
+    "op": "~~",
+    "rhs": "method",
+    "est": 1.0,
+    "se": 0.0,
+    "std_all": 1.0
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "science",
+    "est": 0.636227757,
+    "se": 0.0366530191,
+    "std_all": 0.636227757
+   },
+   {
+    "lhs": "code",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 0.6437996406,
+    "se": 0.0367689239,
+    "std_all": 0.6437996406
+   },
+   {
+    "lhs": "science",
+    "op": "~~",
+    "rhs": "reasoning",
+    "est": 0.6385994102,
+    "se": 0.0366701636,
+    "std_all": 0.6385994102
+   },
+   {
+    "lhs": "code_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": -0.0430842419,
+    "se": 0.0500676713,
+    "std_all": -0.0430260094
+   },
+   {
+    "lhs": "code_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0313826391,
+    "se": 0.050681342,
+    "std_all": 0.030960742
+   },
+   {
+    "lhs": "science_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0615403511,
+    "se": 0.0509057038,
+    "std_all": 0.0604454378
+   },
+   {
+    "lhs": "science_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0633345632,
+    "se": 0.0501757964,
+    "std_all": 0.0631126636
+   },
+   {
+    "lhs": "reasoning_aa",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0309074788,
+    "se": 0.0488945124,
+    "std_all": 0.0316062859
+   },
+   {
+    "lhs": "reasoning_other",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0455000271,
+    "se": 0.0514678168,
+    "std_all": 0.0442024064
+   },
+   {
+    "lhs": "code",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "science",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "reasoning",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   },
+   {
+    "lhs": "method",
+    "op": "~1",
+    "rhs": "",
+    "est": 0.0,
+    "se": 0.0,
+    "std_all": 0.0
+   }
+  ]
+ },
+ "fit": {
+  "trait_only": {
+   "chisq": 187.969120162,
+   "df": 6.0,
+   "pvalue": 0.0,
+   "cfi": 0.8862630676,
+   "tli": 0.715657669,
+   "rmsea": 0.2753551647,
+   "rmsea.ci.lower": 0.2422819036,
+   "rmsea.ci.upper": 0.3098947632,
+   "srmr": 0.0863165386,
+   "aic": 5460.1324699903,
+   "bic": 5543.9532254796,
+   "logl": -2709.0662349952,
+   "npar": 21.0
+  },
+  "ctc_m1": {
+   "chisq": 1.4467209902,
+   "df": 3.0,
+   "pvalue": 0.694620532,
+   "cfi": 1.0,
+   "tli": 1.0048542629,
+   "rmsea": 0.0,
+   "rmsea.ci.lower": 0.0,
+   "rmsea.ci.upper": 0.0632539087,
+   "srmr": 0.0074499728,
+   "aic": 5279.6100708184,
+   "bic": 5375.405219949,
+   "logl": -2615.8050354092,
+   "npar": 24.0
+  }
+ },
+ "vuong": {
+  "z": -6.537,
+  "distinguishability_w2": 0.509
+ },
+ "icci": {
+  "aic_difference_ci95": [
+   124.601,
+   236.444
+  ],
+  "bic_difference_ci95": [
+   112.626,
+   224.47
+  ]
+ }
+}

@@ -215,5 +215,137 @@ class ApaTableTest(unittest.TestCase):
         self.assertIn("FIML", table)
 
 
+
+
+class CtcShadowInputTest(unittest.TestCase):
+    def test_shadow_record_accepts_cross_loadings(self):
+        rng = np.random.default_rng(7)
+        n = 300
+        traits = {t: rng.normal(size=n) for t in ("code", "science", "reasoning")}
+        method = rng.normal(size=n)
+        rows = []
+        for i in range(n):
+            row = {}
+            for trait, values in traits.items():
+                row[f"{trait}__aa"] = float(values[i] + rng.normal(scale=0.4))
+                row[f"{trait}__other"] = float(
+                    0.9 * values[i] + 0.5 * method[i] + rng.normal(scale=0.4))
+            rows.append(row)
+        indicators = {
+            f"{t}__{m}": (t, "aa" if m == "aa" else "other")
+            for t in traits for m in ("aa", "other")
+        }
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa")
+        record = fm.shadow_record(
+            rows, [str(i) for i in range(n)],
+            {"trait_only": {t: [f"{t}__aa", f"{t}__other"] for t in traits},
+             "ctc_m1": {"model": spec.model,
+                        "cross_loadings": spec.cross_loadings,
+                        "fixed_correlations": spec.fixed_correlations}})
+        self.assertIn("ctc_m1", record["models"])
+        self.assertIn("trait_only vs ctc_m1", record["comparisons"])
+        self.assertIn("method:other", record["models"]["ctc_m1"]["factors"])
+
+    def test_cli_ctc_input_crosses_traits_and_methods(self):
+        import tempfile
+
+        from scipy.stats import norm
+
+        from auto_router_pool import cli, linking
+
+        rng = np.random.default_rng(3)
+        population = {}
+        fields = list(cli.TASK_DIMENSIONS.values()) + list(
+            cli.CTC_OTHER_TASK.values())
+        for i in range(40):
+            population[f"model-{i}"] = {
+                "max": {"tasks": {f: float(50 + rng.normal(scale=10))
+                                  for f in fields}}}
+        with tempfile.TemporaryDirectory() as home:
+            evidence = {
+                "boards": {"board-a": [float(v) for v in range(10, 100, 5)]},
+                "entries": [
+                    {"model": "external-1", "benchmark": "gpqa", "score": 80,
+                     "reporter": "third_party", "board_ref": "board-a"},
+                    {"model": "model-0", "benchmark": "hle", "score": 60,
+                     "reporter": "maker", "board_ref": "board-a"},
+                ],
+            }
+            Path(home, linking.EVIDENCE_FILENAME).write_text(
+                json.dumps(evidence))
+            rows, labels, diagnostics = cli._ctc_shadow_input(
+                population, home, norm)
+        self.assertEqual(diagnostics["external_entries"], 2)
+        self.assertEqual(diagnostics["overlap_models"], 1)
+        self.assertTrue(any(label.endswith("|external") for label in labels))
+        for trait in cli.CTC_TRAITS:
+            self.assertGreater(
+                diagnostics["overlap"][trait]["both_observed"], 0, trait)
+
+
+class CtcReferenceFixtureTest(unittest.TestCase):
+    """CTC(M-1) arithmetic asserted against R lavaan and nonnest2 values."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = json.loads(
+            (FIXTURES / "ctc_reference_values.json").read_text())
+        with (FIXTURES / "ctc_reference_data.csv").open(newline="") as handle:
+            cls.rows = [{k: float(v) for k, v in row.items()}
+                        for row in csv.DictReader(handle)]
+        traits = ("code", "science", "reasoning")
+        indicators = {
+            f"{t}_{m}": (t, "aa" if m == "aa" else "other")
+            for t in traits for m in ("aa", "other")
+        }
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa")
+        cls.trait_only = fm.fit_factor_model(
+            cls.rows, {t: [f"{t}_aa", f"{t}_other"] for t in traits})
+        cls.ctc = fm.fit_factor_model(
+            cls.rows, spec.model, cross_loadings=spec.cross_loadings,
+            fixed_correlations=spec.fixed_correlations)
+
+    def test_fixture_input_hash_matches(self):
+        digest = hashlib.sha256(
+            (FIXTURES / "ctc_reference_data.csv").read_bytes()).hexdigest()
+        self.assertEqual(digest, self.fixture["provenance"]["input_sha256"])
+
+    def test_ctc_fit_matches_lavaan(self):
+        ref = self.fixture["fit"]["ctc_m1"]
+        self.assertAlmostEqual(self.ctc.fit.chi_square, ref["chisq"], delta=0.05)
+        self.assertEqual(self.ctc.fit.df, int(ref["df"]))
+        self.assertAlmostEqual(self.ctc.fit.cfi, ref["cfi"], delta=2e-3)
+        self.assertAlmostEqual(self.ctc.fit.tli, ref["tli"], delta=2e-3)
+        self.assertAlmostEqual(self.ctc.fit.rmsea, ref["rmsea"], delta=2e-3)
+        self.assertAlmostEqual(self.ctc.fit.srmr, ref["srmr"], delta=2e-3)
+        self.assertAlmostEqual(self.ctc.fit.aic, ref["aic"], delta=0.1)
+        self.assertAlmostEqual(self.ctc.fit.bic, ref["bic"], delta=0.1)
+
+    def test_ctc_loadings_match_lavaan(self):
+        by_pair = {(c.indicator, c.factor): c for c in self.ctc.coefficients}
+        for ref in self.fixture["coefficients"]["ctc_m1"]:
+            if ref["op"] == "=~":
+                factor = ("method:other" if ref["lhs"] == "method"
+                          else ref["lhs"])
+                self.assertAlmostEqual(
+                    by_pair[(ref["rhs"], factor)].loading, ref["est"],
+                    delta=2e-3)
+
+    def test_vuong_matches_nonnest2(self):
+        comparison = fm.compare_models(self.trait_only, self.ctc)
+        # lavaan lets the trait-only residual variances go negative; this
+        # module parameterises log residual variance, so that optimum sits
+        # on the boundary and the Vuong z differs in magnitude.  Sign,
+        # verdict, and interval location must still agree with nonnest2.
+        self.assertAlmostEqual(
+            comparison.vuong_z, self.fixture["vuong"]["z"], delta=0.5)
+        self.assertEqual(comparison.verdict, "model B fits better")
+        lo, hi = self.fixture["icci"]["aic_difference_ci95"]
+        self.assertAlmostEqual(
+            comparison.aic_difference_ci95[0], lo, delta=12.0)
+        self.assertAlmostEqual(
+            comparison.aic_difference_ci95[1], hi, delta=12.0)
+
+
 if __name__ == "__main__":
     unittest.main()
