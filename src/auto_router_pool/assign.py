@@ -499,13 +499,63 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
+def _mixture_over(rungs: list[dict], floor: float, mix=None) -> list[tuple] | None:
+    """Cheapest effort mixture whose expected index reaches ``floor``.
+
+    Provider effort rungs are coarse (low, medium, high, xhigh, max) and
+    only measured rungs exist, so a tier floor usually falls between two
+    rungs and the next rung up overshoots it at full price. Routing a
+    share of requests at two rungs makes the expected index a
+    continuous variable without inventing an unmeasured rung:
+
+        minimise   sum(w[r] * run_cost[r])
+        s.t.       sum(w[r] * index[r]) >= floor
+                   sum(w[r]) = 1,  w[r] >= 0
+
+    The optimum uses at most two rungs. Returns ``[(effort, weight)]``
+    sorted by index, or ``None`` when no rung reaches the floor. A
+    single rung at weight 1 is returned when it is already cheapest.
+
+    ``rungs`` is the already-normalised rung list (``index``-sorted); the
+    public ``effort_mixture`` accepts a model's ``variants`` mapping instead.
+    """
+    if not rungs or rungs[-1]["index"] < floor:
+        return None
+    best = None
+    for rung in rungs:
+        if rung["index"] >= floor:
+            candidate = (run_cost(rung, mix), [(rung["effort"], 1.0)])
+            if best is None or candidate[0] < best[0]:
+                best = candidate
+    # Every lower/upper pair, not only adjacent rungs: a cheap low rung
+    # mixed with a cheap high rung can beat both adjacent pairs when the
+    # middle rung is dear (index 40/50/60 at cost 10/100/12, floor 50:
+    # low+high costs 11, the best adjacent or single candidate 12).
+    for position, lower in enumerate(rungs):
+        for upper in rungs[position + 1:]:
+            if lower["index"] >= floor or upper["index"] < floor:
+                continue
+            span = upper["index"] - lower["index"]
+            if span <= 0:
+                continue
+            weight_upper = (floor - lower["index"]) / span
+            weight_lower = 1.0 - weight_upper
+            cost = (weight_lower * run_cost(lower, mix)
+                    + weight_upper * run_cost(upper, mix))
+            candidate = (cost, [(lower["effort"], weight_lower),
+                                (upper["effort"], weight_upper)])
+            if best is None or candidate[0] < best[0]:
+                best = candidate
+    return None if best is None else best[1]
+
+
 def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None:
     """Cheapest effort mixture whose expected index reaches ``floor``.
 
     Provider effort rungs are coarse (low, medium, high, xhigh, max) and
     only measured rungs exist, so a tier floor usually falls between two
     rungs and the next rung up overshoots it at full price. Routing a
-    share of requests at each adjacent rung makes the expected index a
+    share of requests at two rungs makes the expected index a
     continuous variable without inventing an unmeasured rung:
 
         minimise   sum(w[r] * run_cost[r])
@@ -516,30 +566,7 @@ def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None
     sorted by index, or ``None`` when no rung reaches the floor. A
     single rung at weight 1 is returned when it is already cheapest.
     """
-    rungs = _rungs(variants)
-    if not rungs or rungs[-1]["index"] < floor:
-        return None
-    best = None
-    for rung in rungs:
-        if rung["index"] >= floor:
-            candidate = (run_cost(rung, mix), [(rung["effort"], 1.0)])
-            if best is None or candidate[0] < best[0]:
-                best = candidate
-    for lower, upper in zip(rungs, rungs[1:]):
-        if lower["index"] >= floor or upper["index"] < floor:
-            continue
-        span = upper["index"] - lower["index"]
-        if span <= 0:
-            continue
-        weight_upper = (floor - lower["index"]) / span
-        weight_lower = 1.0 - weight_upper
-        cost = (weight_lower * run_cost(lower, mix)
-                + weight_upper * run_cost(upper, mix))
-        candidate = (cost, [(lower["effort"], weight_lower),
-                            (upper["effort"], weight_upper)])
-        if best is None or candidate[0] < best[0]:
-            best = candidate
-    return None if best is None else best[1]
+    return _mixture_over(_rungs(variants or {}), floor, mix)
 
 
 def _peak(rungs: list[dict]) -> dict:
@@ -1713,6 +1740,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
             effort_support=None, allow_indexless: bool | None = None,
+            mixtures: dict | None = None,
             risk=None, risk_cap: float = 0.0, quota=None,
             effort_cap: str | None = None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
@@ -1967,9 +1995,49 @@ def members(ladders: dict, floor, mix=None, allow=None,
         if picked is None:
             raise RuntimeError(f"membership_solver_failed:{name}")
         chosen = rungs[picked]
+        # The cheapest admitted rung is what the wire format can publish
+        # (tier_model_configs carries one effort per model). The effort
+        # mixture is the intended per-request distribution over the model's
+        # measurable rungs; it is recorded as evidence for an opt-in consumer
+        # that samples discrete effort at the provider boundary. It never
+        # changes which model is admitted or which single rung is published.
+        mixture: list[tuple] | None = None
+        if not isinstance(floor, dict) and floor is not None:
+            # Include below-floor measured rungs so _mixture_over can mix
+            # rungs around the floor instead of only using rungs
+            # already above the floor (single-rung at weight 1).
+            mixture_eligible = []
+            for rung in rungs:
+                if supported is not None and rung["effort"] not in supported:
+                    continue
+                if (band_measured
+                        and effort_ordinal(rung["effort"])
+                        > effort_ordinal(effort_cap)):
+                    continue
+                if not rung.get("price_measured", True) and name not in free_set:
+                    continue
+                scores = _scores(rung)
+                absent = [dimension for dimension in asked if dimension not in scores]
+                if absent:
+                    continue
+                # Below-floor shortfall: include for mixture calculation;
+                # the floor constraint is enforced by _mixture_over.
+                if ceil is not None and any(
+                    dimension in scores and scores[dimension] > ceil[dimension]
+                    for dimension in ceil
+                ):
+                    continue
+                if caps and not (
+                    name in free_set and (rung.get("index") or 0) > 0
+                ) and not _within_caps(rung, caps):
+                    continue
+                mixture_eligible.append(rung)
+            mixture = _mixture_over(mixture_eligible, float(floor), mix)
+            if mixtures is not None and mixture is not None:
+                mixtures[name] = mixture
         if report is not None:
             scores = _scores(chosen)
-            report.append({
+            entry: dict = {
                 "model": name,
                 "admitted": True,
                 "effort": chosen["effort"],
@@ -1981,7 +2049,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     for dimension in asked
                 },
                 "price_usd": round(run_cost(chosen, mix), 10),
-            })
+            }
+            if mixture is not None:
+                entry["effort_mixture"] = mixture
+            report.append(entry)
         drawn.append((name, chosen))
     drawn, reserved = _reserve_scarce(drawn, quota)
     for name, _chosen in reserved:
@@ -2013,6 +2084,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   capacity=None, scale=None, fixed=(), limit=None,
                   hard=None, free_models=(), risk=None,
                   risk_cap: float = 0.0, quota=None,
+                  mixtures: dict | None = None,
                   effort_cap: str | None = None) -> dict:
     """``members`` widened by the smallest reported relaxation, when it is short.
 
@@ -2145,6 +2217,86 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
             })
             uncapped["status"] = optimize.membership_status(uncapped)
             report = uncapped
+    # Record effort mixtures for models admitted by relaxation that the strict
+    # members() pass did not already cover, so the tier's effort_mixtures
+    # receipt is complete for every kept member. The mixture is computed
+    # under the conditions the program actually applied -- the reported
+    # floor/ceiling relaxation amounts and a dropped price cap -- never
+    # under the original cell the member could not enter; the receipt
+    # carries floor, slack and the relaxation amounts beside the mixtures,
+    # so the effective basis stays derivable and relaxed evidence is never
+    # presented as clearing the original floor. The never-relaxed bans
+    # (hard quality floors, the floor slack limit, the effort band, the
+    # free model's price-cap exemption) mirror columns() exactly.
+    if mixtures is not None and not isinstance(floor, dict) and floor is not None:
+        relaxed = {
+            entry["constraint"]: entry.get("amount")
+            for entry in report.get("relaxations", [])
+        }
+        bound = float(floor) - room.get("intel", 0.0)
+        effective_floor = bound - (relaxed.get("floor:intel") or 0.0)
+        effective_top = None if top is None else {
+            dimension: value + (relaxed.get(f"ceiling:{dimension}") or 0.0)
+            for dimension, value in top.items()
+        }
+        cap_dropped = "price_cap" in relaxed
+        for name, _rung in report.get("members", []):
+            if name in fixed or name in mixtures:
+                continue
+            variants = ladders.get(name)
+            if not variants:
+                continue
+            supported = (effort_support or {}).get(name)
+            model_rungs = _rungs(variants or {}, allow_indexless=indexless_ok)
+            band_measured = effort_cap is not None and any(
+                effort_ordinal(r["effort"]) <= effort_ordinal(effort_cap)
+                and (supported is None or r["effort"] in supported)
+                for r in model_rungs
+            )
+            eligible = []
+            for r in model_rungs:
+                if supported is not None and r["effort"] not in supported:
+                    continue
+                if (band_measured
+                        and effort_ordinal(r["effort"])
+                        > effort_ordinal(effort_cap)):
+                    continue
+                if not r.get("price_measured", True) and name not in free_set:
+                    continue
+                scores = _scores(r)
+                absent = [d for d in asked if d not in scores]
+                if absent:
+                    continue
+                if any(
+                    dimension not in scores or scores[dimension] < value
+                    for dimension, value in (hard or {}).items()
+                ):
+                    continue
+                if any(
+                    dimension in floors
+                    and dimension in scores
+                    and asked[dimension] - room.get(dimension, 0.0)
+                    - scores[dimension]
+                    > float(limit[dimension]) + 1e-12
+                    for dimension in (limit or {})
+                ):
+                    continue
+                if effective_top is not None and any(
+                    d in scores and scores[d] > effective_top[d]
+                    for d in effective_top
+                ):
+                    continue
+                if caps and not (
+                    name in free_set and (r.get("index") or 0) > 0
+                ) and (
+                    (r.get("index") or 0) <= 0
+                    or (not cap_dropped and not _within_caps(r, caps))
+                ):
+                    continue
+                eligible.append(r)
+            mixture = _mixture_over(eligible, effective_floor, mix)
+            if mixture is not None:
+                mixtures[name] = mixture
     return report
 
 

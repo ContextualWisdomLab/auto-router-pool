@@ -1721,6 +1721,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 floor[metric] = threshold if existing is None else max(existing, threshold)
                 slack[metric] = 0.0
         receipt: list[dict] = []
+        tier_mixtures: dict[str, list[tuple]] = {}
         picked = members(
             ladders, floor, mix,
             allow=lambda model, tier=tier: allow(tier, model),
@@ -1731,6 +1732,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
             effort_support=effort_support,
+            mixtures=tier_mixtures,
             risk=tier_risk, risk_cap=risk_cap, quota=quota,
             effort_cap=effort_cap(name, tier),
         )
@@ -1752,6 +1754,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 hard=quality_floors, free_models=free_models,
                 risk=tier_risk, risk_cap=risk_cap, quota=quota,
+                mixtures=tier_mixtures,
                 effort_cap=effort_cap(name, tier),
             )
             if len(relaxation["members"]) > len(picked):
@@ -1792,6 +1795,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 "kept": [model for model, _ in picked],
                 "members": receipt,
+                "effort_mixtures": tier_mixtures,
             }
             if relaxation is not None and relaxation["relaxations"]:
                 evidence_receipt["relaxed"] = relaxation["relaxations"]
