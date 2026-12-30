@@ -1206,6 +1206,8 @@ def _ctc_naming_record():
     return rows
 
 
+FACTOR_SHADOW_RECORD_VERSION = 2
+
 # General-model dimension indicators under the same naming rule:
 # dimension -> <task_type>_<benchmark>.
 DIMENSION_INDICATORS = {
@@ -1409,8 +1411,12 @@ def record_factor_model_shadow(population, home) -> dict:
     ctc_rows, ctc_labels, ctc_diagnostics = _ctc_shadow_input(
         population, home, _norm)
     naming = _ctc_naming_record()
+    # The record version is part of the digest: a fitting-code change must
+    # refit even when the input rows are unchanged, or a corrected fit
+    # never replaces a record written by the old code.
     digest = _hashlib.sha256(
-        _json.dumps([rows, ctc_rows, naming], sort_keys=True).encode()
+        _json.dumps([rows, ctc_rows, naming, FACTOR_SHADOW_RECORD_VERSION],
+                    sort_keys=True).encode()
     ).hexdigest()
     path = Path(home) / factor_model.SHADOW_FILENAME
     if path.exists():
@@ -1430,6 +1436,7 @@ def record_factor_model_shadow(population, home) -> dict:
     record = factor_model.shadow_record(rows, labels, models)
     record["input_sha256"] = digest
     record["dimensions"] = usable
+    record["record_version"] = FACTOR_SHADOW_RECORD_VERSION
     record["indicator_naming"] = {
         "rule": "<task_type>_<benchmark> snake_case",
         "legacy_dimension_names": {
