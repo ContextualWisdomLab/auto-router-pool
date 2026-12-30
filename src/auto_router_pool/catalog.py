@@ -1456,12 +1456,12 @@ def _measure_capabilities(client, name: str, identifier: str,
         # that id is not another group's name (the gateway would route the
         # pinned probe to that group). The row's own group name is the name
         # already probed, so an id equal to it is confirmed by re-probing.
-        if not isinstance(identifier, str) or identifier in (
+        if identifier in (
             set(group_names or ()) - {name}
         ):
             return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
         for _ in range(2):
-            _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
+            _, pinned_reason, _, _ = probe_chat_refusal(client, str(identifier))
             if pinned_reason != "unavailable_404":
                 return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
         return {"remove": True, "reason": reason, "warn_on_400": False}
