@@ -3522,6 +3522,18 @@ class CapacityReportTest(unittest.TestCase):
                 run.assert_called_once()
         self.assertEqual(pool.fingerprint([], []), before)
 
+    def test_routing_policy_version_changes_watch_fingerprint(self):
+        # An objective change (ADR 0034/0035) moves no catalogue row and no
+        # policy value; the version in the fingerprint is what forces the
+        # watch tick to re-plan instead of serving the old objective plan.
+        from auto_router_pool import pool
+
+        before = pool.fingerprint([], [])
+        with mock.patch.object(pool, "ROUTING_POLICY_VERSION",
+                               pool.ROUTING_POLICY_VERSION + 1):
+            self.assertNotEqual(pool.fingerprint([], []), before)
+        self.assertEqual(pool.fingerprint([], []), before)
+
     def test_bad_policy_in_env_file_stops_before_the_gateway(self):
         with TemporaryDirectory() as home, mock.patch.dict(os.environ, {}, clear=True):
             env = Path(home) / "env"

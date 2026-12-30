@@ -1,4 +1,5 @@
 import copy
+import threading
 import unittest
 
 from auto_router_pool import quarantine
@@ -463,6 +464,37 @@ class VerifiedQuarantineTest(unittest.TestCase):
         result = quarantine.verify_deployments(client, rows, {"g"}, lambda _: ("ok", ""), apply=True)
         self.assertEqual(result[0]["action"], "failed")
         self.assertTrue(rows[0]["model_info"]["blocked"])
+
+
+class VerifyDeploymentsConcurrencyTest(unittest.TestCase):
+    def test_health_verdicts_are_collected_concurrently(self):
+        # The watch tick is probe-bound; asking deployments one at a time
+        # made this sweep a sequential tail. A barrier of four only trips
+        # when the health calls actually overlap.
+        rows = [row("g", f"d{i}") for i in range(4)]
+        barrier = threading.Barrier(4, timeout=10)
+
+        def health(deployment):
+            barrier.wait()
+            return ("ok", "")
+
+        result = quarantine.verify_deployments(
+            FakeClient(), rows, {"g"}, health, apply=False
+        )
+        self.assertEqual(result, [])
+
+    def test_groups_in_use_are_never_probed(self):
+        rows = [row("g", "d1"), row("h", "d2")]
+        probed = []
+
+        def health(deployment):
+            probed.append(deployment)
+            return ("ok", "")
+
+        quarantine.verify_deployments(
+            FakeClient(), rows, {"g", "h"}, health, apply=False, in_use={"g"}
+        )
+        self.assertEqual(probed, ["d2"])
 
 
 if __name__ == "__main__":

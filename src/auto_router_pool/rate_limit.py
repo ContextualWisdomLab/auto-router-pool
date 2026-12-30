@@ -837,7 +837,7 @@ def cliproxy_rate_limit_watch(
     home: Path | None = None,
     apply: bool = False,
     now: float | None = None,
-    workers: int = 4,
+    workers: int = 8,
     policy: RateLimitPolicy | None = None,
     cooled: AbstractSet[str] = frozenset(),
     clock=None,
@@ -984,8 +984,13 @@ def cliproxy_rate_limit_watch(
     deferred.difference_update(to_probe)
     readings: dict[str, dict] = {}
     received_at: dict[str, float] = {}
-    for upstream in sorted({scoped[d]["identity"]["upstream"] for d in to_probe}):
-        reading = direct_probe(upstream)
+    # One direct question per upstream, and the upstreams are independent:
+    # asking sequentially made this report the largest single phase of the
+    # watch tick. Receipt times are still stamped per upstream after the
+    # answers land, in the same sorted order.
+    upstreams = sorted({scoped[d]["identity"]["upstream"] for d in to_probe})
+    answers = health_many(direct_probe, upstreams, workers=workers)
+    for upstream, reading in zip(upstreams, answers):
         received_at[upstream] = float(clock_fn()) if now is None else now_ts
         readings[upstream] = reading if isinstance(reading, dict) else {"state": "unmeasured"}
     report["probed_upstreams"] = len(readings)

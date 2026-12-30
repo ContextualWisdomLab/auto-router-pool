@@ -1197,7 +1197,7 @@ DEPLOYMENT_SAMPLES = 3
 # full catalogue took longer than the cron slot, so the next tick found the lock
 # held and skipped. The pool stays small: the point of the probe is to observe
 # rate limits, not to create them.
-PROBE_WORKERS = 8
+PROBE_WORKERS = 16
 
 
 class _Clock:
