@@ -3653,5 +3653,40 @@ class CapacityReportTest(unittest.TestCase):
 
 
 
+
+class RefreshLockWaitTest(unittest.TestCase):
+    """The hourly catalogue sync must queue behind a watch tick, not skip."""
+
+    def test_acquire_waits_for_the_holder_then_takes_the_lock(self):
+        import fcntl
+        import threading
+
+        with TemporaryDirectory() as home:
+            path = Path(home) / "auto-pool-refresh.lock"
+            path.touch()
+            with path.open("r") as holder, path.open("r") as waiter:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # No wait budget: the watch tick's own behaviour, skip at once.
+                self.assertFalse(cli.acquire_refresh_lock(waiter, 0))
+                threading.Timer(
+                    0.2, fcntl.flock, args=(holder, fcntl.LOCK_UN)
+                ).start()
+                started = time.monotonic()
+                self.assertTrue(cli.acquire_refresh_lock(waiter, 5))
+                self.assertGreaterEqual(time.monotonic() - started, 0.15)
+
+    def test_acquire_gives_up_after_the_wait_budget(self):
+        import fcntl
+
+        with TemporaryDirectory() as home:
+            path = Path(home) / "auto-pool-refresh.lock"
+            path.touch()
+            with path.open("r") as holder, path.open("r") as waiter:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                started = time.monotonic()
+                self.assertFalse(cli.acquire_refresh_lock(waiter, 0.3))
+                self.assertLess(time.monotonic() - started, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
