@@ -1,7 +1,10 @@
 import unittest
 
 from auto_router_pool import assign, optimize, pool
-from auto_router_pool.quota import QuotaReading, scarcity, scarcity_map
+from auto_router_pool.quota import (
+    DEMAND_PROFILE_KST, QuotaReading, allowance_curve, demand_cdf,
+    scarcity, scarcity_map,
+)
 
 WEEK = 7 * 86400
 NOW = 1_000_000_000
@@ -39,15 +42,22 @@ class ScarcityTest(unittest.TestCase):
         over = QuotaReading(
             remaining=0.85, reset_at=NOW + WEEK - 3600, window=WEEK)
         self.assertEqual(scarcity(over, now=NOW), float("inf"))
+        # 14% one hour in is also past the intraday curve bound (the
+        # forecast share plus headroom opens only about 6% of the
+        # window by then), so it waits for the curve, not the day.
         under = QuotaReading(
             remaining=0.86, reset_at=NOW + WEEK - 3600, window=WEEK)
-        self.assertLess(scarcity(under, now=NOW), float("inf"))
+        self.assertEqual(scarcity(under, now=NOW), float("inf"))
+        inside = QuotaReading(
+            remaining=0.95, reset_at=NOW + WEEK - 3600, window=WEEK)
+        self.assertLess(scarcity(inside, now=NOW), float("inf"))
 
     def test_daily_allowance_renews_on_the_next_day(self):
-        # 20% used 1.1 days in is inside the two-day allowance (2/7);
+        # 19% used 1.1 days in is inside the two-day allowance (2/7)
+        # and inside the intraday curve bound for day two;
         # 30% is past it and waits for day three.
         inside = QuotaReading(
-            remaining=0.80, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
+            remaining=0.81, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
         self.assertLess(scarcity(inside, now=NOW), float("inf"))
         past = QuotaReading(
             remaining=0.70, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
@@ -70,11 +80,11 @@ class ScarcityTest(unittest.TestCase):
         self.assertEqual(scarcity(reading, now=NOW), float("inf"))
 
     def test_burn_inside_the_daily_allowance_prices_the_overshoot(self):
-        # 10% used one hour in is inside the 1/7 allowance, so the group
-        # stays eligible, charged at the measured burn: (0.10 / 1.68h
-        # floored elapsed) over (0.90 / 167h remaining) is about 11x.
+        # 5% used one hour in is inside the intraday curve bound, so
+        # the group stays eligible, charged at the measured burn and
+        # the ahead-of-forecast factor: well above the on-pace 7x.
         reading = QuotaReading(
-            remaining=0.90, reset_at=NOW + WEEK - 3600, window=WEEK)
+            remaining=0.95, reset_at=NOW + WEEK - 3600, window=WEEK)
         self.assertGreater(scarcity(reading, now=NOW), 10.0)
         self.assertLess(scarcity(reading, now=NOW), float("inf"))
 
@@ -245,6 +255,76 @@ class AllocationTest(unittest.TestCase):
         report = assign.relax_members(
             ladders, 55.0, want=2, quota={"astra": float("inf")})
         self.assertNotIn("astra", [name for name, _ in report["members"]])
+
+
+
+
+class IntradayDemandCurveTest(unittest.TestCase):
+    """The daily allowance opens along the forecast demand curve.
+
+    Day one starts 2026-12-30 10:38 KST (the Codex Pro reset). The
+    measured profile peaks at 22:00 and troughs at 06:00, so the same
+    cumulative use is over the bound in the morning and inside it at
+    the evening peak: the 1/7 daily budget is distributed by forecast
+    demand, not evenly and not all at the day boundary.
+    """
+
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        kst = timezone(timedelta(hours=9))
+        self.start = datetime(2026, 12, 30, 10, 38, tzinfo=kst).timestamp()
+
+    def reading(self, used):
+        return QuotaReading(remaining=1.0 - used,
+                            reset_at=self.start + WEEK, window=WEEK)
+
+    def test_profile_is_a_distribution_with_a_peak_and_a_trough(self):
+        self.assertAlmostEqual(sum(DEMAND_PROFILE_KST), 1.0, places=3)
+        self.assertGreater(DEMAND_PROFILE_KST[22], DEMAND_PROFILE_KST[6] * 4)
+        self.assertEqual(demand_cdf(0), 0.0)
+        self.assertAlmostEqual(demand_cdf(86400 - 1), 1.0, places=3)
+
+    def test_bound_opens_with_forecast_not_evenly(self):
+        morning = allowance_curve(self.reading(0.0), now=self.start + 3 * 3600)
+        evening = allowance_curve(self.reading(0.0), now=self.start + 12 * 3600)
+        self.assertLess(morning["forecast_share"], 0.15)
+        self.assertGreater(evening["forecast_share"], 0.5)
+        self.assertLess(morning["bound"], evening["bound"])
+        self.assertLess(evening["bound"], evening["daily_cap"])
+        self.assertAlmostEqual(evening["daily_cap"], 1 / 7, places=6)
+
+    def test_same_use_binds_in_morning_and_opens_at_peak(self):
+        # 8% of the window is 56% of the daily budget: past the
+        # morning curve bound, inside it by the 22:00 peak.
+        reading = self.reading(0.08)
+        self.assertEqual(scarcity(reading, now=self.start + 3 * 3600),
+                         float("inf"))
+        self.assertLess(scarcity(reading, now=self.start + 12 * 3600),
+                        float("inf"))
+
+    def test_ahead_of_forecast_is_priced_and_relaxes(self):
+        reading = self.reading(0.03)
+        morning = scarcity(reading, now=self.start + 3600)
+        peak = scarcity(reading, now=self.start + 12 * 3600)
+        self.assertGreater(morning, 20.0)
+        self.assertLess(peak, 8.0)
+        self.assertGreater(morning, peak * 3)
+
+    def test_curve_never_exceeds_the_daily_cap(self):
+        # Even at the last minute of the day, and however wrong the
+        # forecast was, cumulative use past 1/7 is out: the curve
+        # bound is capped by the daily allowance it distributes.
+        reading = self.reading(0.15)
+        self.assertEqual(scarcity(reading, now=self.start + 23 * 3600),
+                         float("inf"))
+        curve = allowance_curve(reading, now=self.start + 23 * 3600)
+        self.assertLessEqual(curve["bound"], curve["daily_cap"] + 1e-12)
+
+    def test_bound_is_monotone_over_the_day(self):
+        bounds = [allowance_curve(self.reading(0.0),
+                                  now=self.start + h * 3600)["bound"]
+                  for h in range(24)]
+        self.assertEqual(bounds, sorted(bounds))
 
 
 if __name__ == "__main__":

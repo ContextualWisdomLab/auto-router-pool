@@ -1026,6 +1026,19 @@ sequence tiebreak the receipt contract does not carry.
   tier's deployments, so membership is allocation and fallback order
   conserves nothing.
 
+- The daily quota allowance opens along a forecast demand curve, not
+  evenly and not all at the day boundary (`quota.allowance_curve`,
+  ADR 0032): cumulative use on day k is bounded by
+  `(k + min(1, forecast_share + 0.35)) / window_days`, where
+  `forecast_share` is the measured hour-of-day demand profile
+  (`DEMAND_PROFILE_KST`, s1 SpendLogs 28 days ending 2026-12-30, peak
+  22:00 KST) mass elapsed in the allowance day. The curve bound never
+  exceeds the daily cap, so a wrong forecast cannot spend tomorrow's
+  budget today; spending ahead of forecast inside the bound raises
+  scarcity by the spent-to-forecast ratio (capped), relaxing as the
+  peak arrives. Re-measure the profile before trusting it past a
+  season; never replace it with a uniform profile, which is the
+  morning-drain failure this closes.
 - Quota resets and worth are append-only history, not state
   (`quota_history.py`, ADR 0025 amendment 2026-12-30): every applied
   tick appends its OAuth quota observations to

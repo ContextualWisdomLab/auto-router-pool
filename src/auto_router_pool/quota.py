@@ -59,6 +59,31 @@ a day" as a constraint of the program. As ``remaining -> 0`` the
 multiplier also grows without bound. A surplus never discounts below
 list price, so cheapest-sufficient is preserved.
 
+The daily allowance alone still lets the whole 1/7 go before noon: the
+bound opens fully at the day boundary, so a morning drain spends the
+budget the evening peak needed. The allowance therefore opens along a
+forecast demand curve, not evenly and not all at once. Demand is not
+uniform over the clock: measured on s1 SpendLogs for the 28 days ending
+2026-12-30 (1,159,768 successful calls, USD 28,483 at list prices), the
+hour-of-day spend share in KST peaks at 22:00 (8.4%), 17:00 (7.3%) and
+23:00 (6.5%), with a morning shoulder at 09:00-10:00 (6.0% each), and
+troughs at 06:00 (1.6%) and 07:00 (2.1%). ``DEMAND_PROFILE_KST`` is that
+measured profile. On day ``k`` the cumulative bound is
+
+    used <= (k + min(1, forecast_share + headroom)) / window_days
+
+where ``forecast_share`` is the profile mass between the day's start
+clock time and now, and ``headroom`` is 0.35 of a daily budget: the
+forecast may be wrong by a third of a day before the bound binds, but
+no forecast error lets cumulative use pass the daily cap, because the
+curve bound never exceeds it. Inside the bound, spending ahead of the
+forecast is priced: the pace multiplier is raised by the ratio of
+today's spent share to the forecast share (floored forecast, capped
+factor), so a model burning its budget in a trough hour is charged for
+the peak hour it is starving, and the charge relaxes as the forecast
+catches up. Sub-day windows have no intraday curve; their allowance
+is the whole window as before.
+
 A governed model with no measurement is never assumed unlimited. It is
 charged the largest measured scarcity in the pool; when nothing in the pool
 is measured it is ineligible (``None``), because an unmeasured quota passing
@@ -94,6 +119,84 @@ class QuotaReading:
     window: float | None = None
 
 
+# Measured hour-of-day demand profile (KST), s1 SpendLogs, 28 days
+# ending 2026-12-30: share of successful-call spend by clock hour.
+# Peaks 22:00/17:00/23:00, morning shoulder 09:00-10:00, trough
+# 06:00-07:00. Re-measure before trusting it past a season; the bound
+# below carries headroom precisely so a stale profile cannot starve a
+# legitimate peak, only price and cap a trough-hour drain.
+DEMAND_PROFILE_KST = (
+    0.0413, 0.0427, 0.0302, 0.0255, 0.0274, 0.0241, 0.0163, 0.0206,
+    0.0315, 0.0602, 0.0595, 0.0412, 0.0338, 0.0304, 0.0476, 0.0536,
+    0.0520, 0.0734, 0.0512, 0.0229, 0.0316, 0.0344, 0.0838, 0.0649,
+)
+_KST_OFFSET = 9 * 3600.0
+# Forecast error the bound tolerates, as a share of one daily budget.
+INTRADAY_HEADROOM = 0.35
+# The ahead-of-forecast price factor never exceeds this: burn already
+# prices a sustained drain, and an unbounded factor would double-count.
+INTRADAY_FACTOR_CAP = 8.0
+# Spending within this multiple of forecast is on forecast: the
+# profile is an average, and pricing every wobble above it would
+# charge an even burn for the shape of the day it already follows.
+INTRADAY_FORECAST_TOLERANCE = 1.25
+
+
+def demand_cdf(clock_seconds: float) -> float:
+    """Forecast share of a day's demand before a KST clock time.
+
+    Linear inside the hour: the profile is hourly, and a step function
+    would open a whole peak hour's allowance at its first minute.
+    """
+    total = sum(DEMAND_PROFILE_KST)
+    clock = float(clock_seconds) % 86400.0
+    hour = int(clock // 3600)
+    within = (clock - hour * 3600) / 3600.0
+    before = sum(DEMAND_PROFILE_KST[:hour])
+    return (before + DEMAND_PROFILE_KST[hour] * within) / total
+
+
+def allowance_curve(reading: QuotaReading | None,
+                    now: float | None = None) -> dict | None:
+    """The cumulative allowance bound at ``now``, with its forecast.
+
+    ``bound`` is the hard cumulative cap on used share right now: the
+    daily cap opened along the forecast demand curve plus headroom.
+    ``forecast_share`` is the profile mass elapsed in the current
+    allowance day; ``daily_cap`` is where the bound ends the day.
+    ``None`` when the reading carries no usable clock.
+    """
+    if reading is None or reading.reset_at is None or not reading.window:
+        return None
+    moment = time.time() if now is None else float(now)
+    window = float(reading.window)
+    horizon = float(reading.reset_at) - moment
+    if window <= 0 or horizon <= 0:
+        return None
+    day = 86400.0
+    elapsed = window - horizon
+    if window < day:
+        return {"day_index": 0, "daily_budget": 1.0,
+                "forecast_share": min(1.0, max(0.0, elapsed / window)),
+                "bound": 1.0, "daily_cap": 1.0}
+    day_index = int(math.floor(max(elapsed, 0.0) / day))
+    daily_budget = day / window
+    day_start = float(reading.reset_at) - window + day_index * day
+    share = (demand_cdf(moment + _KST_OFFSET)
+             - demand_cdf(day_start + _KST_OFFSET)) % 1.0
+    # At the exact day boundary the modulo reads 0 while a full day of
+    # profile has elapsed; the day index already advanced, so 0 is the
+    # new day's share and is correct.
+    opened = min(1.0, share + INTRADAY_HEADROOM)
+    return {
+        "day_index": day_index,
+        "daily_budget": daily_budget,
+        "forecast_share": share,
+        "bound": min(1.0, (day_index + opened) * daily_budget),
+        "daily_cap": min(1.0, (day_index + 1) * daily_budget),
+    }
+
+
 def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | None:
     """Pace-adjusted cost multiplier for one reading; ``None`` is unmeasured.
 
@@ -125,11 +228,28 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         # day opens, however the floors are set. A sub-day window's
         # allowance is the whole window, so only zero remaining binds.
         day = 86400.0
-        allowance = min(
+        # The allowance opens along the forecast demand curve: the
+        # bound is the daily cap scaled by the profile mass elapsed
+        # today plus headroom, never above the daily cap itself, so a
+        # wrong forecast cannot spend tomorrow's budget today.
+        curve = allowance_curve(reading, now=moment)
+        allowance = curve["bound"] if curve else min(
             1.0, (math.floor(max(elapsed, 0.0) / day) + 1) * day / window)
         if used > allowance + 1e-9:
             return math.inf
         pace = (horizon / window) / remaining * max(1.0, window / day)
+        if curve and window >= day:
+            # Ahead of forecast is priced, not only capped: today's
+            # spent share over the forecast share raises the multiplier
+            # until the peak the budget was saved for arrives. The
+            # forecast floor keeps the first minutes of a day, when
+            # the profile mass is near zero, from pricing rounding.
+            spent_today = max(
+                0.0, used - curve["day_index"] * curve["daily_budget"])
+            spent_share = spent_today / curve["daily_budget"]
+            ratio = spent_share / max(curve["forecast_share"], 0.05)
+            pace *= min(max(ratio / INTRADAY_FORECAST_TOLERANCE, 1.0),
+                        INTRADAY_FACTOR_CAP)
         if elapsed > 0 and used > 0:
             # Measured burn over allowed burn. The elapsed share is floored
             # at one percent of the window: a reading taken in the first
