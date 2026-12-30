@@ -1020,6 +1020,21 @@ def main(argv=None) -> int:
     if not settings.key:
         print(json.dumps({"error": "missing environment", "names": ["LITELLM_MASTER_KEY"]}))
         return 1
+    # Observed-failure evidence for terminal eligibility (ADR 0039),
+    # read before any write this run may make -- including seed
+    # unblocking -- so a failed read leaves the gateway untouched.
+    # An unreadable SpendLogs is no evidence, and no evidence fails
+    # closed: the existing graph is left untouched and the run reports
+    # the failure, rather than re-electing a resort that may be the
+    # group observed looping. A transient database failure therefore
+    # delays a terminal change; it never silently requalifies anyone.
+    from . import spend_logs
+
+    runaway = spend_logs.terminal_runaway(days=RUNAWAY_WINDOW_DAYS)
+    if runaway is None:
+        print(json.dumps({"error": "spend_logs_unreadable",
+                          "detail": "terminal runaway evidence unavailable"}))
+        return 1
     client = Client(settings.litellm_base, settings.key)
     rows = models(client)
     seeded: list[str] = []
@@ -1116,19 +1131,6 @@ def main(argv=None) -> int:
     quality_floor = (
         reference[round(0.25 * (len(reference) - 1))] if reference else None
     )
-    # Observed-failure evidence for terminal eligibility (ADR 0039).
-    # An unreadable SpendLogs is no evidence, and no evidence fails
-    # closed: the existing graph is left untouched and the run reports
-    # the failure, rather than re-electing a resort that may be the
-    # group observed looping. A transient database failure therefore
-    # delays a terminal change; it never silently requalifies anyone.
-    from . import spend_logs
-
-    runaway = spend_logs.terminal_runaway(days=RUNAWAY_WINDOW_DAYS)
-    if runaway is None:
-        print(json.dumps({"error": "spend_logs_unreadable",
-                          "detail": "terminal runaway evidence unavailable"}))
-        return 1
     result, unhealthy_skipped = _probe_live_terminal(
         client, rows, current_values, prices, cooling, banned=frozenset(banned),
         measured=measured, quality_floor=quality_floor, runaway=runaway,

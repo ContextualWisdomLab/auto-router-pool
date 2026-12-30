@@ -5,6 +5,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 from auto_router_pool import live
@@ -802,7 +803,7 @@ class TerminalRunawayTest(unittest.TestCase):
 
     # Both groups are family-less, so rank falls to price: laguna is the
     # cheaper candidate and wins unless the runaway gate removes it.
-    PRICES_BOTH = {
+    PRICES_BOTH: ClassVar = {
         "laguna-xs-2.1": {"input_cost_per_token": 1e-8,
                           "output_cost_per_token": 1e-8},
         "gemini-3.8-flash": {"input_cost_per_token": 7.5e-7,
@@ -813,7 +814,7 @@ class TerminalRunawayTest(unittest.TestCase):
         return [row("laguna-xs-2.1"), row("laguna-xs-2.1"),
                 row("gemini-3.8-flash"), row("gemini-3.8-flash")]
 
-    MEASURED_BOTH = {"laguna-xs-2.1": 50.0, "gemini-3.8-flash": 50.0}
+    MEASURED_BOTH: ClassVar = {"laguna-xs-2.1": 50.0, "gemini-3.8-flash": 50.0}
 
     def test_high_runaway_rate_candidate_is_excluded(self):
         # 79/3772 = 2.09% over 7 days: the 2026-12-30 nemotron shape.
@@ -884,11 +885,11 @@ class TerminalRunawayTest(unittest.TestCase):
     def test_sanitize_is_idempotent_with_runaway_exclusion(self):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"),
                 row("laguna-xs-2.1"), row("gemini-3.8-flash")]
-        kwargs = dict(
-            measured={"gpt-6.2-sol": 53.8, "laguna-xs-2.1": 50.0,
-                      "gemini-3.8-flash": 50.0},
-            runaway={"laguna-xs-2.1": {"n": 3772, "runaway": 79}},
-        )
+        kwargs = {
+            "measured": {"gpt-6.2-sol": 53.8, "laguna-xs-2.1": 50.0,
+                         "gemini-3.8-flash": 50.0},
+            "runaway": {"laguna-xs-2.1": {"n": 3772, "runaway": 79}},
+        }
         first = live.sanitize(rows, {"fallbacks": []}, PRICES, **kwargs)
         second = live.sanitize(
             rows, {"fallbacks": first["fallbacks"]}, PRICES, **kwargs)
@@ -899,7 +900,8 @@ class TerminalRunawayTest(unittest.TestCase):
 class MainRunawayEvidenceTest(unittest.TestCase):
     def test_unreadable_spend_logs_fails_closed_without_writing(self):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"),
-                row("gemini-3.8-flash"), row("gemini-3.8-flash")]
+                row("gemini-3.8-flash", blocked=True),
+                row("gemini-3.8-flash", blocked=True)]
         for index, item in enumerate(rows):
             item["model_info"]["id"] = f"id-{index}"
         posts = []
@@ -918,6 +920,8 @@ class MainRunawayEvidenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings = types.SimpleNamespace(
                 home=Path(directory), key="test-key", litellm_base="http://x")
+            seed = Path(directory) / "seed.json"
+            seed.write_text(json.dumps({"gemini-3.8-flash": "id-2"}))
             stdout = io.StringIO()
             with mock.patch.object(live.Settings, "from_env",
                                    return_value=settings), \
@@ -926,7 +930,8 @@ class MainRunawayEvidenceTest(unittest.TestCase):
                     mock.patch("auto_router_pool.spend_logs.terminal_runaway",
                                return_value=None), \
                     contextlib.redirect_stdout(stdout):
-                code = live.main(["--apply", "--home", directory])
+                code = live.main(["--apply", "--home", directory,
+                                  "--seed-file", str(seed)])
             self.assertEqual(code, 1)
             self.assertEqual(posts, [])
             self.assertEqual(json.loads(stdout.getvalue())["error"],
