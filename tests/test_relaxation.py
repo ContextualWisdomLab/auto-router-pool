@@ -36,8 +36,8 @@ def _admissible(rung, floor, slack, limit):
     return True
 
 
-def _cost(chosen, floor, slack, ceiling, scale):
-    """``(floor slack, ceiling slack)`` in resolution steps for one subset."""
+def _cost(chosen, floor, slack, ceiling, scale, usable=(), limit=None):
+    """``(scalarised, money, floor slack, ceiling slack)`` (ADR 0034)."""
     floor_cost = sum(
         max([floor[d] - slack.get(d, 0.0) - r.scores[d] for r in chosen] + [0.0])
         * _weight(scale, d)
@@ -48,11 +48,22 @@ def _cost(chosen, floor, slack, ceiling, scale):
         * _weight(scale, d)
         for d in ceiling
     )
-    return floor_cost, ceil_cost
+    money = sum(float(r.cost) for r in chosen)
+    scalarised = money
+    for d in floor:
+        ratios = [float(r.cost) / float(r.scores[d]) for r in usable
+                  if float(r.scores.get(d) or 0.0) > 0]
+        lam = max(ratios) / max(1, len(floor)) if ratios else 0.0
+        scalarised += lam * max(
+            [floor[d] - slack.get(d, 0.0) - r.scores[d] for r in chosen] + [0.0])
+    unlimited = sum(
+        max([floor[d] - slack.get(d, 0.0) - r.scores[d] for r in chosen] + [0.0])
+        * _weight(scale, d) for d in floor if d not in (limit or {}))
+    return unlimited, scalarised, money, floor_cost, ceil_cost
 
 
 def _oracle(rungs, floor, slack, ceiling, scale, want, fixed, limit):
-    """Lexicographic optimum of (floor slack, ceiling slack) by enumeration."""
+    """Lexicographic optimum of (scalarised, money, slack, ceiling)."""
     usable = [r for r in rungs if _admissible(r, floor, slack, limit)]
     models = sorted({r.model for r in usable})
     target = min(want, len(models))
@@ -65,22 +76,17 @@ def _oracle(rungs, floor, slack, ceiling, scale, want, fixed, limit):
             continue
         if not pinned <= {(r.model, r.effort) for r in chosen}:
             continue
-        value = _cost(chosen, floor, slack, ceiling, scale)
+        value = _cost(chosen, floor, slack, ceiling, scale, usable, limit)
         if best is None or value < best:
             best = value
     return target, best
 
 
 def _report_cost(report, scale):
-    floor_cost = sum(
-        entry["amount"] * _weight(scale, entry["constraint"].split(":", 1)[1])
-        for entry in report["relaxations"] if entry["constraint"].startswith("floor:")
-    )
-    ceil_cost = sum(
-        entry["amount"] * _weight(scale, entry["constraint"].split(":", 1)[1])
-        for entry in report["relaxations"] if entry["constraint"].startswith("ceiling:")
-    )
-    return floor_cost, ceil_cost
+    objective = report["objective"]
+    return (objective["unlimited_slack_steps"], objective["scalarised"],
+            objective["money"], objective["floor_slack_steps"],
+            objective["ceiling_slack_steps"])
 
 
 def _instance(seed):
@@ -144,9 +150,13 @@ class RelaxMembershipPropertyTest(unittest.TestCase):
                 self.assertIsNotNone(best)
                 assert best is not None
                 got = _report_cost(report, scale)
-                self.assertAlmostEqual(got[0], best[0], delta=TOLERANCE)
-                if abs(got[0] - best[0]) <= TOLERANCE:
-                    self.assertLessEqual(got[1], best[1] + TOLERANCE)
+                # Money first, then performance: the whole lexicographic
+                # objective equals the enumerated optimum, and the
+                # Pareto improvement program proves no admissible
+                # membership dominates the chosen one.
+                for index in range(5):
+                    self.assertAlmostEqual(got[index], best[index], delta=1e-4)
+                self.assertLessEqual(report["pareto"]["improvement"], 1e-6)
                 if want > target:
                     self.assertEqual(report["unrelaxable"][0]["short_by"], want - target)
 
@@ -317,7 +327,10 @@ class RelaxMembersTest(unittest.TestCase):
         self.assertEqual(report["status"], "unrelaxable")
         self.assertEqual(report["members"], [])
 
-    def test_price_cap_gives_way_before_the_floor(self):
+    def test_price_cap_stands_while_the_tier_can_fill(self):
+        # ADR 0034: the price-per-index cap is a cost constraint. A dear
+        # model that clears the floor does not outbid it with strength;
+        # the floor relaxes to the cheaper sufficient member instead.
         ladders = {
             "cheap": _ladder(60.0, cin=0.1, cout=0.1),
             "dear": _ladder(60.0, cin=100.0, cout=100.0),
@@ -327,9 +340,11 @@ class RelaxMembersTest(unittest.TestCase):
             ladders, 59.0, self.MIX, caps=(0.01, 0.01), want=2,
             allow=lambda name: bool(name),
         )
-        self.assertEqual(report["relaxations"][0]["constraint"], "price_cap")
-        self.assertEqual(sorted(m for m, _ in report["members"]), ["cheap", "dear"])
+        self.assertNotIn(
+            "price_cap", [e["constraint"] for e in report["relaxations"]])
+        self.assertEqual(sorted(m for m, _ in report["members"]), ["cheap", "weak"])
         self.assertEqual(report["status"], "relaxed")
+        self.assertLessEqual(report["pareto"]["improvement"], 1e-6)
 
     def test_cap_relaxation_that_still_falls_short_reports_both_facts(self):
         report = assign.relax_members(

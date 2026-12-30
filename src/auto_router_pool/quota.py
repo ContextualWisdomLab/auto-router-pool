@@ -133,9 +133,10 @@ class QuotaReading:
     ``demand`` is a fitted ``demand.DemandModel`` (or None for the
     fixed profile fallback). ``scheduled_reset_at`` /
     ``reset_probability_24h`` / ``reset_probability_48h`` are the
-    composite public reset outlook (``codex_resets``): they shorten
-    the period the remaining quota must be distributed over, they do
-    not relax any cap.
+    composite public reset outlook (``codex_resets``): only an
+    explicit scheduled reset shortens the period the remaining quota
+    must be distributed over; probabilities are reporting only and
+    buy no allocation (ADR 0035).
     """
 
     remaining: float
@@ -156,14 +157,21 @@ class QuotaReading:
 def effective_horizon(reading: QuotaReading, now: float) -> float | None:
     """Seconds the remaining quota must be distributed over.
 
-    The account's own reset is the outer bound. An explicit scheduled
-    reset sooner than that replaces it. Otherwise the composite
-    24h/48h reset probabilities give the expected time to reset,
-    E[min(T, horizon)], integrating the survival curve through
-    (0, 1), (24h, 1-p24), (48h, 1-p48), then flat to the horizon: the account
-    reset is certain, an earlier public reset is probable. A nearer
-    expected reset raises the sustainable burn rate through the same
-    pace arithmetic; there is no separate relaxation rule.
+    Worst case, not expectation (ADR 0035). The account own reset is
+    the distribution period; only an explicit scheduled reset sooner
+    than that replaces it. A probable earlier reset never shortens
+    the period: with p24 = 0.110 and p48 = 0.209 the expected time
+    E[min(T, 7d)] is indeed 5.74 days -- survival (0, 1), (1d, 0.890),
+    (2d, 0.791), flat to 7d integrates to 0.945 + 0.841 + 3.955 -- but
+    spending as if the period were 5.74 days raises the daily budget
+    by 22% on a reset that, on those same numbers, does not arrive
+    within 48 hours with probability 79.1%. The expectation is a
+    mean over worlds; allocation must survive the world where the
+    reset does not come, so the period is the account horizon (the
+    worst case, and every quantile of min(T, horizon) up to the
+    survival level at the horizon) until a reset is scheduled or
+    measured. The probabilities stay on the reading for reporting;
+    they buy no allocation.
     """
     if reading.reset_at is None:
         return None
@@ -173,27 +181,7 @@ def effective_horizon(reading: QuotaReading, now: float) -> float | None:
     scheduled = reading.scheduled_reset_at
     if scheduled is not None and now < float(scheduled) < float(reading.reset_at):
         return float(scheduled) - now
-    p24, p48 = reading.reset_probability_24h, reading.reset_probability_48h
-    if p24 is None and p48 is None:
-        return horizon
-    day = 86400.0
-    points = [(0.0, 1.0)]
-    if p24 is not None:
-        points.append((min(day, horizon),
-                       1.0 - min(1.0, max(0.0, float(p24)))))
-    if p48 is not None and horizon > day:
-        points.append((min(2 * day, horizon),
-                       1.0 - min(1.0, max(0.0, float(p48)))))
-    # Past the forecast window the only remaining reset is the
-    # account's own at the horizon: survival stays at its 48h level
-    # until then, it does not decay linearly to zero.
-    points.append((horizon, points[-1][1]))
-    expected = 0.0
-    for (t0, s0), (t1, s1) in zip(points, points[1:]):
-        if t1 > t0:
-            expected += (t1 - t0) * (s0 + s1) / 2.0
-    return min(horizon, max(3600.0, expected))
-
+    return horizon
 
 # Measured hour-of-day demand profile (KST), s1 SpendLogs, 28 days
 # ending 2026-12-30: share of successful-call spend by clock hour.

@@ -1711,30 +1711,56 @@ def quota_reserved(name, quota) -> bool:
     return value is not None and value > 1.0
 
 
-def _reserve_scarce(entries, quota):
+def _reserve_scarce(entries, quota, costs=None):
     """Drop quota-reserved entries a tier does not need for redundancy.
 
-    Membership is allocation: LiteLLM's usage-based routing shares a
-    tier's traffic among its deployments, so a reserved model admitted
-    to every tier it clears spends its daily budget in every tier,
-    however last the fallback order puts it. The row is therefore
-    conditional: when at least ``tier_min_members`` sustainable models
-    (multiplier 1) already fill the tier, reserved models take
-    ``x = 0`` here and stay available to tiers only they can fill;
-    below that count they are kept, because reservation must not empty
-    a tier or strip its fallback. ``entries`` are ``(name, ...)``
-    tuples; the kept entries keep their order.
+    Membership is allocation: a tier member shares the tier traffic, so
+    a reserved model admitted to every tier it clears spends its daily
+    budget in every tier, however last the fallback order puts it. The
+    row is therefore a resource constraint, not only a price:
+
+    - when at least ``tier_min_members`` sustainable models (multiplier
+      1) already fill the tier, every reserved model takes ``x = 0``
+      here and stays available to tiers only it can fill;
+    - when no member is sustainable -- every model on the same
+      subscription window carries the same scarcity multiplier, so the
+      multiplier is a common factor that cancels in every relative
+      price (2026-12-30: 116.78 on every governed model) -- the tier
+      keeps its ``tier_min_members`` cheapest members by
+      scarcity-adjusted run cost and reserves the dearer governed
+      extras. Quota consumption per run is proportional to list cost,
+      so the dear extra is the allocation the allowance cannot carry;
+      keeping it because no sustainable alternative exists made soft
+      overshoot pricing an unlimited allowance.
+
+    Below the redundancy minimum nothing is dropped: reservation must
+    not empty a tier or strip its fallback. ``entries`` are
+    ``(name, ...)`` tuples and ``costs`` maps a name to its
+    scarcity-adjusted run cost; without costs the second row cannot
+    rank members and only the first row applies. Kept entries keep
+    their order.
     """
     from . import policy
 
+    minimum = policy.current().tier_min_members
     sustainable = sum(
         1 for entry in entries if not quota_reserved(entry[0], quota))
-    if sustainable < policy.current().tier_min_members:
-        return list(entries), []
-    kept = [entry for entry in entries if not quota_reserved(entry[0], quota)]
-    dropped = [entry for entry in entries if quota_reserved(entry[0], quota)]
-    return kept, dropped
-
+    if sustainable >= minimum:
+        kept = [entry for entry in entries if not quota_reserved(entry[0], quota)]
+        dropped = [entry for entry in entries if quota_reserved(entry[0], quota)]
+        return kept, dropped
+    if costs and len(entries) > minimum:
+        ranked = sorted(
+            entries,
+            key=lambda entry: (
+                float(costs.get(entry[0], float("inf"))), entry[0]))
+        keep_names = {entry[0] for entry in ranked[:minimum]}
+        kept = [entry for entry in entries
+                if entry[0] in keep_names or not quota_reserved(entry[0], quota)]
+        dropped = [entry for entry in entries if entry not in kept]
+        if len(kept) >= minimum and dropped:
+            return kept, dropped
+    return list(entries), []
 
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
@@ -2054,7 +2080,11 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 entry["effort_mixture"] = mixture
             report.append(entry)
         drawn.append((name, chosen))
-    drawn, reserved = _reserve_scarce(drawn, quota)
+    drawn, reserved = _reserve_scarce(
+        drawn, quota,
+        costs={name: run_cost(rung, mix) * (quota_multiplier(name, quota) or 1.0)
+               for name, rung in drawn},
+    )
     for name, _chosen in reserved:
         if excluded is not None:
             excluded.append({"model": name, "reasons": ["quota_pace_reserved"]})
@@ -2086,7 +2116,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   risk_cap: float = 0.0, quota=None,
                   mixtures: dict | None = None,
                   effort_cap: str | None = None) -> dict:
-    """``members`` widened by the smallest reported relaxation, when it is short.
+    """``members`` widened by the cheapest sufficient relaxation, when it is short.
 
     The columns and their bans are exactly those of ``members``: a model the
     tier's contract rejects, a group with no live deployment, an effort the
@@ -2186,25 +2216,21 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
         limit=limit,
     )
     if caps and (report["unrelaxable"] or _floor_relaxed(report)):
-        # The price cap is cost policy, the floor is the quality the tier
-        # exists to buy: the cap gives way before the floor does. The uncapped
-        # program wins when it closes more of the shortfall or needs less
-        # floor slack to do it.
+        # The price-per-index cap is a cost constraint, not a preference
+        # the floor slack can outbid: it gives way only when the capped
+        # program cannot fill the tier at all. Ranking the uncapped
+        # program by floor slack first readmitted a model whose price
+        # per index point exceeded the anchor cap whenever it was
+        # stronger, which is how a $1.20/run model kept a code tier
+        # beside a $0.30/run model under scarcity 116.78 (ADR 0034).
         uncapped = optimize.relax_membership(
             columns(False), floors, room, top, want=want, scale=scale, fixed=fixed,
             limit=limit,
         )
 
         def rank(item):
-            """Shortfall first, then normalised floor slack."""
-            short = sum(entry.get("short_by", 0) for entry in item["unrelaxable"])
-            slack_used = sum(
-                (entry["amount"] or 0.0) / ((scale or {}).get(
-                    entry["constraint"].split(":", 1)[1]) or 1.0)
-                for entry in item["relaxations"]
-                if entry["constraint"].startswith("floor:")
-            )
-            return (short, slack_used)
+            """Shortfall only: the cap stands unless the tier stays short."""
+            return sum(entry.get("short_by", 0) for entry in item["unrelaxable"])
 
         if uncapped["status"] != "unresolved" and rank(uncapped) < rank(report):
             uncapped["relaxations"].insert(0, {
@@ -2650,7 +2676,18 @@ def grow(
         # Growth can make a reserved seed redundant: once the grown
         # cell holds two sustainable members, the reserved model the
         # strict pass kept for redundancy leaves this tier.
-        assembled, _reserved = _reserve_scarce(kept + extra[:room], quota)
+        assembled_entries = kept + extra[:room]
+        assembled, _reserved = _reserve_scarce(
+            assembled_entries, quota,
+            costs={
+                model: run_cost(
+                    next((r for r in all_rungs.get(model, [])
+                          if r["effort"] == effort), {"in": 0, "out": 0}),
+                    mix,
+                ) * (quota_multiplier(model, quota) or 1.0)
+                for model, effort in assembled_entries
+            },
+        )
         grown[tier] = _free_first(assembled, free_models)
         if constraints is not None:
             # A grown member is a published member, so the receipt is closed
