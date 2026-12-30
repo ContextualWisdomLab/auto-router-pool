@@ -15,6 +15,8 @@ import re
 import time
 import urllib.error
 import urllib.request
+from functools import cache as memoize
+from xml.etree import ElementTree as ET
 
 DEFAULT_BASE = "https://artificialanalysis.ai/models/"
 DECISION_BASE = "https://artificialanalysis.ai/decision-models/"
@@ -27,7 +29,13 @@ MARKERS = ('"initialModels":[', '"models":[')
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
-CACHE_SCHEMA = 5
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+# 7: retain CalendarBench, including effort rows with no other scores.
+CACHE_SCHEMA = 7
+# An upgraded entry owes one refetch for rows an older parser dropped. The debt is
+# paid a few pages per tick, oldest first, so an upgrade never becomes the AA
+# fetch storm that refetching the whole cache would be.
+UPGRADE_REFETCH_PER_TICK = 4
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -41,9 +49,135 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr", "automationBenchPartialScore",
+    "mkaClimbWsr", "calendarBench", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
+
+
+def _task_key(row: dict, field: str) -> str | None:
+    """The row key that carries ``field``: exact spelling first, then any case.
+
+    AA renames a field's case without changing the eval (``frontierCode20`` ->
+    ``frontiercode20``), and an exact lookup turned that into "not measured".
+    """
+    if _finite(row.get(field)):
+        return field
+    folded = field.lower()
+    for key, value in row.items():
+        if isinstance(key, str) and key.lower() == folded and _finite(value):
+            return key
+    return field if field in row else None
+
+
+def _task_scores(row: dict) -> dict:
+    """Finite TASK_FIELDS scores stored under their canonical names."""
+    tasks = {}
+    for field in TASK_FIELDS:
+        key = _task_key(row, field)
+        if key is not None and _finite(row.get(key)):
+            tasks[field] = row[key]
+    return tasks
+
+
+_CANONICAL_TASKS = {field.lower(): field for field in TASK_FIELDS}
+
+
+def _canonical_path(path: object) -> object:
+    """A top-level task field's canonical name in any published case."""
+    return _CANONICAL_TASKS.get(path.lower(), path) if isinstance(path, str) else path
+
+
+def _canonical_inventory(items: list, tasks: dict) -> list[dict]:
+    """Inventory items with task paths folded onto their canonical names.
+
+    A task leaf is recorded once: the exact-case leaf wins over another spelling
+    whatever the key order, and a canonical name ``tasks`` measured is dropped.
+    """
+    kept: dict = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = _canonical_path(item.get("path"))
+        if path in tasks or (path in kept and item.get("path") != path):
+            continue
+        kept[path] = {**item, "path": path}
+    return list(kept.values())
+
+
+def _task_inventory(row: dict, tasks: dict) -> list[dict]:
+    """``_field_inventory`` reconciled with the canonical task scores.
+
+    A task field's null or nonnumeric leaf is recorded once, under its canonical
+    name, whatever case AA published it in. A canonical name that some spelling
+    measured is not inventoried, and one with no leaf at all is absent.
+    """
+    items = _canonical_inventory(_field_inventory(row), tasks)
+    recorded = {item["path"] for item in items}
+    return items + [
+        {"path": field, "status": "absent"}
+        for field in TASK_FIELDS if field not in recorded and field not in tasks
+    ]
+
+
+def _undecidable(variant: dict, tasks: dict) -> bool:
+    """Whether a cached rung cannot say what a fresh parse would record.
+
+    Two finite spellings of one task field leave the winning row unknown, and a
+    leaf stored under another spelling sits beside an ``absent`` schema 5 may
+    have synthesised, so its status cannot be recovered either.
+    """
+    spellings: dict = {}
+    for key, value in (variant.get("numeric") or {}).items():
+        path = _canonical_path(key)
+        if path in TASK_FIELDS and _finite(value):
+            spellings.setdefault(path, set()).add(key)
+    if any(len(keys) > 1 for keys in spellings.values()):
+        return True
+    return any(
+        isinstance(item, dict) and _canonical_path(item.get("path")) in TASK_FIELDS
+        and item.get("path") != _canonical_path(item.get("path"))
+        and _canonical_path(item.get("path")) not in tasks
+        for item in variant.get("field_inventory") or ()
+    )
+
+
+def _upgrade(entry: dict) -> bool:
+    """Recover task scores from schema 5/6 numeric inventories.
+
+    Retained rungs can answer immediately, but each page owes one bounded
+    refetch for rows scored only on a previously unrecognized task.
+    """
+    previous = entry.get("schema", 1)
+    if previous not in (5, 6):
+        return False
+    variants = [v for v in (entry.get("variants") or {}).values() if isinstance(v, dict)]
+    recovered = [
+        {**_task_scores(v.get("numeric") or {}), **(v.get("tasks") or {})} for v in variants
+    ]
+    if any(_undecidable(v, tasks) for v, tasks in zip(variants, recovered)):
+        return False
+    for variant, tasks in zip(variants, recovered):
+        if tasks:
+            variant["tasks"] = tasks
+            if isinstance(variant.get("source"), dict):
+                variant["source"]["task_fields"] = sorted(tasks)
+        if isinstance(variant.get("field_inventory"), list):
+            variant["field_inventory"] = _canonical_inventory(variant["field_inventory"], tasks)
+    entry["schema"] = CACHE_SCHEMA
+    entry.setdefault("upgraded_from", previous)
+    return True
+
+
+def upgrade_cache(cache: dict) -> int:
+    """Upgrade every cache entry that ``_upgrade`` can answer; count them.
+
+    The count is reported apart from ``refresh_stale``'s, which counts fetches:
+    an entry upgraded here cost no AA traffic.
+    """
+    return sum(
+        1 for entry in (cache or {}).values()
+        if isinstance(entry, dict) and "variants" in entry and _upgrade(entry)
+    )
 
 
 class LayoutError(ValueError):
@@ -135,12 +269,16 @@ def numerical_population(html: str, *, source_url: str | None = None,
         effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
         source_id = row.get("id")
         source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        tasks = _task_scores(row)
         entry = {
             "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
             "numeric_fields": _numeric_fields(row),
-            "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
-            "field_inventory": _field_inventory(row),
+            "tasks": tasks,
+            # Raw spellings stay in ``numeric``; a task leaf is reported under
+            # the canonical name ``tasks`` uses, so one record never calls a
+            # field both measured and absent.
+            "field_inventory": _canonical_inventory(_field_inventory(row), tasks),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
         }
@@ -186,11 +324,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         index = model.get("intelligenceIndex")
         has_index = _finite(index)
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
-        tasks = {
-            field: model[field]
-            for field in TASK_FIELDS
-            if _finite(model.get(field))
-        }
+        tasks = _task_scores(model)
         if not has_index and not tasks:
             listed += 1
             continue
@@ -211,29 +345,30 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             if _finite(value)
         }
         row_numeric_fields = _numeric_fields(model)
-        row_field_inventory = _field_inventory(model) + [
-            {"path": field, "status": "absent"}
-            for field in TASK_FIELDS
-            if field not in model
-        ]
+        row_field_inventory = _task_inventory(model, tasks)
         existing = variants.get(effort)
         if not has_index and existing is not None and _finite(existing.get("index")):
-            merged_tasks = {**tasks, **(existing.get("tasks") or {})}
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            # Recomputed from the merged numbers so the exact spelling wins
+            # whichever row published it, as it does inside one row.
+            merged_tasks = _task_scores(merged_numeric)
             if merged_tasks:
                 existing["tasks"] = merged_tasks
                 existing["source"]["task_fields"] = sorted(merged_tasks)
-            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
             existing["numeric"] = merged_numeric
             merged_numeric_fields = _merge_by_path(
                 row_numeric_fields, existing.get("numeric_fields") or []
             )
             measured_paths = {item["path"] for item in merged_numeric_fields}
             existing["numeric_fields"] = merged_numeric_fields
+            # A canonical task the merged rows measured is not absent, whichever
+            # spelling measured it.
             existing["field_inventory"] = [
                 item for item in _merge_by_path(
                     row_field_inventory, existing.get("field_inventory") or []
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in merged_tasks
             ]
             if existing.get("in") is None and model.get("price1mInputTokens") is not None:
                 existing["in"] = model["price1mInputTokens"]
@@ -252,8 +387,8 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         prior_out = None
         prior_meta: dict[str, object] = {}
         if existing is not None and not _finite(existing.get("index")):
-            tasks = {**(existing.get("tasks") or {}), **tasks}
             numeric = {**(existing.get("numeric") or {}), **numeric}
+            tasks = _task_scores(numeric)
             numeric_fields = _merge_by_path(
                 existing.get("numeric_fields") or [], numeric_fields
             )
@@ -263,6 +398,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
                     existing.get("field_inventory") or [], field_inventory
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in tasks
             ]
             prior_in = existing.get("in")
             prior_out = existing.get("out")
@@ -419,6 +555,34 @@ def fetch_page(url: str, timeout: float = 20) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def cache_complete(cache: dict) -> bool:
+    """Whether every cached population entry is settled under the current schema.
+
+    An entry is settled when it was parsed at the current schema, or when a
+    refetch at this schema confirmed AA no longer publishes the page (a 404 with
+    no single renamed page in a sitemap read during that refetch). A withdrawn
+    page can never reach the current schema, so without the second clause one
+    retired model would defer the base form forever. A transient failure (5xx,
+    429, network) or a sitemap that could not be read then sets no mark and
+    keeps blocking.
+    """
+    entries = list((cache or {}).values())
+    return bool(entries) and all(
+        isinstance(entry, dict)
+        and "unscored_at" not in entry
+        and "upgraded_from" not in entry
+        and (
+            entry.get("absent_schema", 0) >= CACHE_SCHEMA
+            or (
+                entry.get("schema", 1) >= CACHE_SCHEMA
+                and isinstance(entry.get("variants"), dict)
+                and bool(entry.get("variants"))
+            )
+        )
+        for entry in entries
+    )
+
+
 def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
                   ttl: float = DEFAULT_TTL) -> int:
     """Refetch cached entries whose shape predates the current parser.
@@ -429,21 +593,53 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     published one all along. The schema bump is what says "this entry cannot
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
+
+    An entry whose absence was confirmed at this schema (``absent_schema``) is
+    settled too, so this background migration does not repeatedly refetch it.
+    A normal lookup retries after the negative-cache TTL; a forced lookup always
+    retries. A successful fetch replaces the entry and drops the mark.
     """
+    # An upgraded entry answers at once but still owes its refetch: the rows an
+    # older parser dropped are not in the cache to upgrade. That debt is paid
+    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
+    upgrade_cache(cache)
     stale = [
         slug for slug, entry in (cache or {}).items()
         if isinstance(entry, dict)
         and "variants" in entry
         and entry.get("schema", 1) < CACHE_SCHEMA
+        and entry.get("absent_schema", 0) < CACHE_SCHEMA
     ]
+    entries = [(slug, entry) for slug, entry in (cache or {}).items()
+               if isinstance(entry, dict) and "variants" in entry]
+    owing = sorted(
+        (item for item in entries
+         if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
+        key=lambda item: (item[1].get("refetch_tried") or 0, item[1].get("fetched") or 0),
+    )
+    due = [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
+    for slug in due:
+        cache[slug]["refetch_tried"] = time.time()
+    stale += due
+    # One sitemap read per refresh, and only when some page answers 404: it is
+    # the evidence that a 404 is a withdrawal, so it is read now, not recalled.
+    @memoize
+    def current_index() -> set[str]:
+        """Share one fresh result, even on failure, across every stale page."""
+        return current_model_index(fetch, site_root(base))
+
     for slug in stale:
-        get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
+        get_variants(
+            slug, cache, base=base, ttl=ttl, force=True, fetch=fetch,
+            current_index=current_index,
+        )
     # Count what actually moved to the current schema: a fetch that failed leaves
     # the entry stale and is retried next tick, and reporting it as refetched
-    # would hide that.
+    # would hide that. In-place upgrades are ``upgrade_cache``'s count.
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+        and "upgraded_from" not in (cache.get(slug) or {})
     )
 
 
@@ -455,15 +651,71 @@ def get_variants(
     ttl: float = DEFAULT_TTL,
     force: bool = False,
     fetch=fetch_page,
+    current_index=None,
+    _retry=False,
 ):
-    """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
+    """Return ``(variants, error)``; cached numbers are reused inside ``ttl``.
+
+    ``current_index`` is a zero-argument callable returning a sitemap slug set
+    read now (empty when the read failed); it defaults to one read through
+    ``fetch``. Only that read can certify a 404 as a withdrawal. A confirmed
+    withdrawal returns no routing variants for at most ``NEGATIVE_TTL``, then
+    retries; a forced lookup always retries. Historical variants remain in the
+    cache as measurement evidence. A renamed page is tried once (``_retry``),
+    never followed recursively through aliases.
+    """
     entry = cache.get(slug)
+    unscored = isinstance(entry, dict) and "unscored_at" in entry
+    if unscored and not force and isinstance(entry, dict):
+        checked = entry.get("unscored_at")
+        if (entry.get("unscored_base") == site_root(base)
+                and isinstance(checked, (int, float)) and _finite(checked)
+                and 0 <= time.time() - checked < min(ttl, NEGATIVE_TTL)):
+            return {}, "aa_unscored"
+    absent = isinstance(entry, dict) and entry.get("absent_schema", 0) >= CACHE_SCHEMA
+    if absent and not force and isinstance(entry, dict):
+        checked = entry.get("absent_fetched")
+        if (entry.get("absent_base") == site_root(base)
+                and isinstance(checked, (int, float)) and _finite(checked)
+                and 0 <= time.time() - checked < min(ttl, NEGATIVE_TTL)):
+            return {}, "no_aa_entry"
+    if isinstance(entry, dict) and "variants" in entry and not absent and not unscored:
+        _upgrade(entry)
+    # A redirect's own variants are a copy from when it was resolved; the
+    # published entry is the one later fetches keep current, so a fresh one is
+    # read through. Once that goes stale the registered URL is tried again, so a
+    # name that starts serving its own page is noticed.
+    target = (entry.get("resolved_slug") or entry.get("resolved_to")) if isinstance(entry, dict) else None
+    followed = cache.get(target) if isinstance(target, str) else None
+    target_absent = (
+        isinstance(followed, dict)
+        and followed.get("absent_schema", 0) >= CACHE_SCHEMA
+        and followed.get("absent_base") == site_root(base)
+    )
     if (
         not force
+        and not absent
+        and not unscored
+        and isinstance(target, str)
+        and isinstance(followed, dict)
+        and not target_absent
+        and "variants" in followed
+        and followed.get("schema", 1) >= CACHE_SCHEMA
+        and time.time() - followed.get("fetched", 0) < ttl
+    ):
+        _resolved.setdefault(slug, target)
+        return followed["variants"], None
+    if (
+        not force
+        and not absent
+        and not unscored
+        and not target_absent
         and entry
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
     ):
+        if isinstance(target, str) and target and target != slug:
+            _resolved[slug] = target
         return entry["variants"], None
 
     try:
@@ -474,40 +726,109 @@ def get_variants(
             page, slug, source_url=source_url, fetched_at=fetched_at
         )
     except LayoutError:
-        return (entry["variants"] if entry else {}), "missing_array"
+        return (entry["variants"] if entry and not absent and not unscored else {}), "missing_array"
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
-        # A 404 is the page saying "no such model", which is a skip, not a
-        # layout break; 5xx and 429 stay structural so they are retried.
-        if code == 404:
-            # A provider identifier is not a slug: the gateway registers
-            # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
-            # comparison entry (``nemotron-3-5-super-vl``). One lookup against
-            # AA's own URL space decides whether this is "unmeasured" or "we
-            # guessed the URL wrong", and two matching pages stay ambiguous
-            # rather than one of them being picked.
-            published, note = resolve_slug(slug, model_index())
-            if published and published != slug:
-                _resolved[slug] = published
-                return get_variants(
-                    published, cache, base=base, ttl=ttl, force=True, fetch=fetch
-                )
-            if note == "ambiguous":
-                return (entry["variants"] if entry else {}), "aa_ambiguous"
-            return (entry["variants"] if entry else {}), "no_aa_entry"
-        return (entry["variants"] if entry else {}), "fetch_error"
+        prior = entry["variants"] if entry and not absent and not unscored else {}
+        if code != 404:
+            return prior, "fetch_error"
+
+        root = site_root(base)
+        if current_index is None:
+            current_index = memoize(lambda: current_model_index(fetch, root))
+        if isinstance(entry, dict) and entry.get("absent_base") != root:
+            # A cached negative from another host cannot describe this provider.
+            entry.pop("absent_schema", None)
+            entry.pop("absent_fetched", None)
+            entry.pop("absent_base", None)
+
+        def follow(target):
+            """Pin one rename and share the fresh sitemap with its retry."""
+            found, failure = get_variants(
+                target, cache, base=base, ttl=ttl, force=True, fetch=fetch,
+                current_index=current_index, _retry=True,
+            )
+            if failure is None and target in cache:
+                _resolved[slug] = target
+                cache[slug] = {**cache[target], "resolved_slug": target}
+            if failure == "aa_unscored":
+                if isinstance(entry, dict):
+                    entry.pop("upgraded_from", None)
+                target_entry = cache.get(target)
+                if isinstance(target_entry, dict):
+                    if not target_entry.get("variants") and isinstance(entry, dict):
+                        cache[slug] = {**entry, "resolved_slug": target,
+                                       "unscored_at": time.time(), "unscored_base": root}
+                    else:
+                        alias_entry = {**target_entry, "resolved_slug": target,
+                                       "unscored_at": target_entry.get("unscored_at", time.time()),
+                                       "unscored_base": target_entry.get("unscored_base", root)}
+                        alias_entry.pop("upgraded_from", None)
+                        cache[slug] = alias_entry
+                return {}, failure
+            if failure == "no_aa_entry":
+                return {}, failure
+            return found or prior, failure
+
+        # A cached rename is a hint, never evidence of withdrawal. A retry
+        # cannot follow another cached rename back to the original slug.
+        attempted = None
+        note = None
+        if not _retry:
+            index = model_index(base=root, current_index=current_index)
+            attempted, note = resolve_slug(slug, index)
+            if attempted and attempted != slug:
+                found, failure = follow(attempted)
+                if failure != "no_aa_entry":
+                    return found, failure
+
+        current = current_index()
+        if not current:
+            return prior, "aa_ambiguous" if note == "ambiguous" else "fetch_error"
+        published, note = resolve_slug(slug, current)
+        if published == slug:
+            # The page and this host's current sitemap disagree. Retry later.
+            return prior, "fetch_error"
+        if published and not _retry:
+            if published != attempted:
+                return follow(published)
+            return {}, "no_aa_entry"
+        if not published:
+            # No unique replacement. Preserve the old scores but settle the
+            # schema debt and do not resurrect a withdrawn alias on restart.
+            _resolved.pop(slug, None)
+            if isinstance(entry, dict):
+                entry["absent_schema"] = CACHE_SCHEMA
+                entry["absent_fetched"] = time.time()
+                entry["absent_base"] = root
+                entry.pop("upgraded_from", None)
+                entry.pop("unscored_at", None)
+                entry.pop("unscored_base", None)
+                entry.pop("resolved_slug", None)
+                entry.pop("resolved_to", None)
+        return {}, "aa_ambiguous" if note == "ambiguous" else "no_aa_entry"
     except Exception:
-        return (entry["variants"] if entry else {}), "fetch_error"
+        return (entry["variants"] if entry and not absent and not unscored else {}), "fetch_error"
 
     if not variants:
         # Two different facts share the empty result: AA lists the model but has
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
+        if listed:
+            if not isinstance(entry, dict):
+                entry = {"fetched": time.time(), "schema": CACHE_SCHEMA, "variants": {}}
+                cache[slug] = entry
+            entry["unscored_at"] = time.time()
+            entry["unscored_base"] = site_root(base)
+            entry.pop("upgraded_from", None)
         return {}, ("aa_unscored" if listed else "no_aa_entry")
-    cache[slug] = {
+    refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
+    # The name now serves its own page, so an earlier redirect no longer holds.
+    _resolved.pop(slug, None)
+    cache[slug] = refreshed
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
@@ -515,18 +836,29 @@ def get_variants(
 # AA publishes a page per comparison entry (``nemotron-3-5-super-vl``); requiring
 # the two to be equal made a registered model look unmeasured.
 INDEX_TTL = 24 * 3600
-_index_cache: dict[str, object] = {"fetched": 0.0, "slugs": set()}
+_index_cache: dict[str, tuple[float, set[str]]] = {}
 
 
-def _cached_slugs() -> set[str]:
-    """Return the cached AA slug set with an explicit structural type."""
-    slugs = _index_cache.get("slugs")
-    return slugs if isinstance(slugs, set) and all(isinstance(x, str) for x in slugs) else set()
+def _cached_slugs(base: str) -> tuple[float, set[str]]:
+    """Read the timestamp and validated model-page slugs from one host snapshot."""
+    fetched, slugs = _index_cache.get(base, (0.0, set()))
+    if not isinstance(slugs, set) or not all(isinstance(x, str) for x in slugs):
+        return 0.0, set()
+    return fetched, {slug for slug in slugs if _is_model_page(slug)}
+
 
 # ``registered -> published`` for the slugs this process had to look up, so the
 # tick can report "the page is under another name" instead of leaving the reader
 # to conclude AA never scored the model.
 _resolved: dict[str, str] = {}
+
+
+def remember_resolutions(cache: dict) -> None:
+    """Restore ``registered -> published`` from redirect entries a past tick cached."""
+    for slug, entry in (cache or {}).items():
+        target = (entry.get("resolved_slug") or entry.get("resolved_to")) if isinstance(entry, dict) else None
+        if isinstance(target, str) and target and target != slug:
+            _resolved.setdefault(slug, target)
 
 
 def resolved_slugs() -> dict[str, str]:
@@ -552,7 +884,7 @@ def _is_model_page(slug: str) -> bool:
 
 
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
-                base: str = "https://artificialanalysis.ai") -> set[str]:
+                base: str = "https://artificialanalysis.ai", *, current_index=None) -> set[str]:
     """Every ``/models/<slug>`` AA publishes, cached for ``ttl``.
 
     The sitemap is the one listing that is complete: the models page ships a
@@ -560,20 +892,69 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    cached = {slug for slug in _cached_slugs() if _is_model_page(slug)}
-    fetched = _index_cache.get("fetched")
+    base = site_root(base)
+    fetched, cached = _cached_slugs(base)
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
+    fresh = current_index() if current_index is not None else current_model_index(fetch, base)
+    return fresh or cached
+
+
+def site_root(base: str) -> str:
+    """The host root a ``/models/`` page base belongs to, where its sitemap is.
+
+    ``AA_BASE`` can point at a mirror, with or without a path prefix; a 404
+    from that host is judged against that host's sitemap, never the public one.
+    """
+    return "/".join(str(base).rstrip("/").split("/")[:3])
+
+
+def current_model_index(fetch=fetch_page,
+                        base: str = "https://artificialanalysis.ai") -> set[str]:
+    """AA's model slugs from a sitemap read made now; empty when it failed.
+
+    ``model_index`` may answer from a cached or fallback index, which is right
+    for following a rename but cannot prove that a page is gone. This one never
+    recalls: an empty result means "not verified this time". A successful read
+    also refreshes the cached index.
+    """
+    base = site_root(base)
     try:
         xml = fetch(base + "/sitemap.xml")
+    except urllib.error.HTTPError as error:
+        error.close()
+        return set()
     except Exception:
-        return cached
-    slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
+        return set()
+    if not isinstance(xml, str):
+        return set()
+    # A truncated or interleaved response lists models but is not the full
+    # sitemap; treating it as current could mark a live model withdrawn. Only
+    # a document that parses as XML counts as read, which also admits a
+    # trailing comment, and only a sitemap whose root is ``urlset`` counts.
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return set()
+    if root.tag.rsplit("}", 1)[-1] != "urlset":
+        return set()
+    # The document may prefix its tags with a namespace (``<sm:loc>``), which
+    # the literal-tag extraction would miss and leave the index empty. Only a
+    # page location counts: ``<image:loc>`` shares the local tag name but
+    # names a picture in the image extension's namespace, and a picture path
+    # carrying ``/models/`` must not enter the index, or a 404 lookup would
+    # follow it as if it were a renamed model page. Deriving the expected tag
+    # from the root's own name accepts a prefixed or bare ``loc`` and never
+    # the image extension's.
+    loc_tag = root.tag[:-len("urlset")] + "loc"
+    slugs = {elem.text.split("/models/", 1)[1] for url in root
+             for elem in url if elem.tag == loc_tag and elem.text
+             and "/models/" in elem.text}
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
-        _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs or cached
+        _index_cache[base] = (time.time(), slugs)
+    return slugs
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:

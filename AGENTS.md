@@ -58,9 +58,17 @@ Applied consistently:
 - `assign.place` / `assign.schedule` keep a tier's fallbacks score-equal and
   minimise its run cost. The admissible spread is `assign.resolution`, the
   finest gap between measured adjacent rungs, never a written-down band.
-- Within a tier, equal cost is broken by the highest measured index. A model is
-  never throttled to a rung with a lower index just to fit a cheaper tier:
-  `fable-5-1` belongs at xhigh (50.04), not max (49.28).
+- Within a tier, equal cost is broken by the least effort, then the highest
+  measured index. While the reasoning multiplier is unmeasured every rung
+  prices the same, and resolving that tie to the strongest rung published
+  `max` for every role and tier (2026-12-28): a tier buys the cheapest rung
+  near its floor, so the lower rung that clears the floor wins. A model is
+  still never throttled to a rung with a lower index just to fit a cheaper
+  tier: `fable-5-1` belongs at xhigh (50.04), not max (49.28).
+- A tier's floor is its role anchor's measured vector (budget the weakest
+  measured model, primary the next). Only premium keeps the
+  full-population optimum; the top level is never relaxed. Giving every
+  role the peak vector makes the budget tier a frontier tier.
 - Tier members are not named in a template. Each tier's floor is the measured
   index of the LP role for that level (`TIER_FLOORS`), and every model that can
   reach the floor is a member (`assign.members`).
@@ -69,7 +77,14 @@ Applied consistently:
   highest.
 - `pool.pick_classifier` picks the cheapest model above the same floor for the
   LLM judge, because classification runs on every request.
+- When that floor is unreachable at serving effort, the classifier and the
+  default relax to the cheapest model whose best rung still proves the floor,
+  and to the cheapest available model when none proves it. Relaxing to the
+  highest index is prohibited (ADR 0022).
 - `pool.pick_micro` maximises quality per run cost for light tiers.
+- Effort rungs are coarse and provider-declared. A floor between measured
+  rungs is met by an effort mixture (`assign.effort_mixture`), never by
+  interpolating an unmeasured rung's index (ADR 0023).
 
 Rules that follow:
 
@@ -77,9 +92,10 @@ Rules that follow:
    Derive every floor and tolerance from the measured roster.
 2. When a new assignment is added, write its program in the docstring and a test
    that proves a cheaper qualifying option beats an expensive higher-scoring one.
-3. A tie is settled by performance, then effort: cost first, then the highest
-   measured index inside the tier's resolution, then the cheaper rung. Never
-   pick a lower-index rung to make a model fit a lower tier.
+3. A tie is settled by effort, then performance: cost first, then the least
+   effort rung that clears the floor, then the highest measured index inside
+   the tier's resolution. Never pick a lower-index rung to make a model fit
+   a lower tier.
 4. If the floor is unreachable, relax the floor explicitly and report it; do not
    silently fall back to the most expensive candidate.
 5. An admissible incumbent keeps its role: the previous role table is passed to
@@ -361,7 +377,7 @@ has both `max_input_tokens` and `input_cost_per_token` after maintenance.
 
 ## A router name is an operator label, not a gateway built-in
 
-`auto`, `auto-classify`, `auto-strix` and `auto-advisor` are names this
+`auto`, `auto-classify`, `auto-security` and `auto-advisor` are names this
 software creates as LiteLLM model groups with operator configuration. None is
 a built-in gateway router; never cite the label itself as built-in behaviour.
 A config with custom `tier_definitions` carries its definitions, examples,
@@ -375,11 +391,15 @@ decision is structural.
 
 ## Live refresh needs the patched checkout and verification of /model/info
 
-Edits in a workspace copy do not affect `~/auto-router-pool` or its cron job.
-`scripts/gateway-task.sh` also skips a checkout with tracked modifications, so
-an uncommitted fix is never picked up by cron. Apply the change to the live
-checkout, run maintenance and refresh with the live `.venv`, and read the live
-`auto` row from `/model/info` to prove it changed. A full refresh takes many
+Cron runs from the dedicated production checkout
+`~/auto-router-pool-production`, never from the development checkout
+`~/auto-router-pool`. Edits in a workspace copy or in the development
+checkout do not affect cron, and the development checkout may sit on any
+branch. `scripts/gateway-task.sh` refuses a production checkout with tracked
+modifications, so an uncommitted fix is never picked up by cron. Merge the
+change, let the production checkout fast-forward to it, run maintenance and
+refresh there with its `.venv`, and read the live `auto` row from
+`/model/info` to prove it changed. A full refresh takes many
 minutes and maintenance can exceed a short command timeout; run long steps in
 background, check exit status, and never treat an interrupted partial write as
 a completed apply.
@@ -421,10 +441,13 @@ focused tests. Graph output under `/tmp` is evidence only; do not commit it.
 ## Ship and keep the cron checkout clean
 
 A fix is unfinished until it is committed, pushed, opened as a reviewed PR and
-merged. `scripts/gateway-task.sh` skips a checkout with uncommitted tracked
-changes, so a dirty live checkout silently stops the scheduled refresh from
-using the fix; commit and merge the change, then verify the live row after the
-next applied refresh or maintenance run.
+merged. Cron runs only from the dedicated production checkout
+`~/auto-router-pool-production`, which nobody edits by hand and which stays
+on `main`; `scripts/gateway-task.sh` fails loudly if that checkout is off
+`main` or dirty. Never point cron back at the development checkout: on
+2026-12-26 a work-branch checkout there stopped every allocation tick for
+about 16 hours. Commit and merge the change, then verify the live row after
+the next applied refresh or maintenance run from the production checkout.
 
 ## Headroom load is balanced across hosts through Traefik
 
@@ -513,6 +536,22 @@ deployments (so `maintenance.prompt_cache_drop_pass` heals existing rows), and
 `tier_model_configs` for groups backed by Anthropic deployments (`apply.plan`
 passes that set from `rows`).
 
+## `none` effort is proven per deployment, never inferred
+
+`claude-sonnet-5-6` deployments declare `minimal..max` with default
+`medium` and reject `reasoning_effort: "none"` ("none reasoning effort is
+not supported by every deployment"), yet the classifier was pinned to
+`none` because a ladder starting at `minimal` -- or no ladder at all on the
+live deployment -- was read as proof. Support is now the intersection
+across every deployment of the group, blocked ones included
+(`apply.effort_supports`, `client_catalog.deployment_efforts`); `none` is
+probed like every other rung (`client.REASONING_LEVELS`) and published to
+tiers or the client catalogue only when that intersection contains it.
+The classifier takes the cheapest proven rung (`none`, else the adjacent
+`minimal`), and omits the parameter -- the deployment default -- when
+neither is proven. A `none` that is the declared default is labelled
+Default in the client catalogue.
+
 ## Audit `LiteLLM_SpendLogs` regularly and treat revoked accounts as structural
 
 The last 1,000 failure rows in `LiteLLM_SpendLogs` showed **430+ failures**
@@ -535,6 +574,15 @@ scales) and PR #156 (`ensure_tier_fallbacks` prunes edges with missing
 deployments). Updating those fixtures brought `python -m unittest discover -s
 tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
 calls.
+
+## Automate EOL model replacement (ADR 0021)
+
+Item 23 "Automate EOL model replacement"의 done-means를 달성한다:
+
+1. `src/auto_router_pool/quarantine.py`: 400(모델 블록 조건 제외)/404/503 구조적 오류를 감지해 배포 행에 `blocked_reason`을 채우고, 해당 모델을 등록·풀·폴백 후보에서 배제한다. LiteLLM model block 조건의 400은 `blocked_reason`을 채우지 않고 기존 동작을 유지한다(SOUL #2 예외).
+2. `src/auto_router_pool/retirements.py`: `retirement_replacements()`가 은퇴 공지의 `replacement` 또는 `suggested_replacement`로부터 은퇴 모델→후계자 맵을 구성한다.
+3. `src/auto_router_pool/cli.py`: `removed_models`를 `unavailable` 집합에 추가해 LP 역할 할당과 tiers 계산에서 배제한다. tiers 완성 이후 은퇴 모델이 포함된 tier 입력을 floor-clearing 후계자로 교체한다(TIER_FLOORS/TIER_DIMENSIONS로 floor 확인).
+4. `docs/adr/0021-automate-eol-model-replacement.md`: ADR 작성. `tests/test_structure_quarantine.py`, `tests/test_retirements.py`, `tests/test_tiers.py`에 회귀·속성 테스트 추가. 전체 pytest suite 통과, ruff 클린.
 
 ## Keep Kompress disabled on hosts without `[ml]` or AVX2
 
@@ -607,7 +655,7 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 ## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
 
 LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
-`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-security`,
 `auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
 inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
 takes 1-3 seconds across DB fetches for 1,100+ models, every single
@@ -635,6 +683,67 @@ identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
 `aa.py` (both `get_decision_scores` and `get_variants`) prevents unclosed HTTP
 file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
 cleaning up <HTTPError>` messages so the full test suite runs warning-free.
+
+## Workstream C: a CLIProxyAPI rate limit that should have cleared but did not
+
+`rate_limit.cliproxy_rate_limit_watch` (ADR 0021) tracks one episode per
+CLIProxyAPI deployment in `cliproxy-rate-limit-episodes-v2.json` (schema v2, key
+`deployments`): when the limit started, the earliest announced reset, the reset
+source (`reset_seconds`, `retry-after` or `reset_time`), a redacted last
+upstream error, the newest probes and `probe_count`. A deployment is
+`not_recovering` when its announced reset plus `grace_seconds` has passed while
+the latest probe is still a rate limit, or when no reset was ever announced and
+the episode outlived `unannounced_bound_seconds`. Once a rate limit is observed,
+`availability_held` remains true through intervening 402/credit, 5xx and
+unmeasured probes; none is reclassified as rate-limit-not-recovering, but none
+releases routing eligibility until an `ok` probe clears the episode. A 402/credit
+answer is `budget_exhausted`, a 5xx is `upstream_error`; a `hosted_vllm` "Too Many Requests" is an ordinary throttle
+outside the `cliproxyapi-shared` credential and is never tracked.
+
+Rules:
+
+- Scope is CLIProxyAPI rows that are blocked or in a LiteLLM cooldown, plus any
+  row with an episode. Other credentials are never probed and never tracked.
+- The watcher never writes to the registry. Not-recovering deployments are
+  compiled as unavailable by the plan (`unavailable_ids` unioned with Redis
+  cooldown ids), so their groups leave the tiers until one probe answers; they
+  are never deleted and the recovery sweeps restore them on their own evidence.
+  A successful episode clear writes `auto-pool-replan-pending` so a maintenance
+  run cannot consume the recovery signal before a successful plan publication.
+  `plan_drift` includes Redis cooldown IDs, and the v2-aware `live.py` terminal
+  fallback picker honors active episodes too.
+- Every bound comes from `RateLimitPolicy` with documented environment
+  overrides (`AUTO_POOL_RATE_LIMIT_{GRACE,UNANNOUNCED,BACKOFF_BASE,
+  BACKOFF_MAX,PROBE_HISTORY}`); defaults reuse existing policy constants. Probe
+  timestamps use the injected clock at response receipt, not the start of a
+  sequential probe batch.
+  Backoff doubles from the base to the cap and never delays the detection
+  deadline. A preview writes nothing.
+- The v2 state file is the only episode memory and survives restarts; a legacy v1
+  file (ADR 0016, per-upstream) is read for migration but never overwritten, so
+  rollback cannot destroy v2 history. An unreadable existing v2 file is reported
+  and fails closed rather than becoming an empty state. The watcher,
+  `--health-report` (read-only snapshot) and the `--watch` no-change line all
+  read the same file, so one schema change must keep all three working.
+- Absence of evidence is not evidence of absence. An empty `/model/info` read
+  (`rows == []`, what `models()` returns on an unreadable registry) is an
+  outage: the watcher keeps every saved episode, reports them unprobed with
+  `registry_read_empty`, and writes nothing — an empty read must never delete
+  episodes as `deployment_gone`, or the next tick would re-admit every throttled
+  group without one answering probe. A migrated v1 episode carries the neutral
+  `cooldown` scope, never an inferred `blocked`: the v1 record does not say how
+  the deployment was held, and claiming blocked would end the episode on the
+  first unblocked row without a probe.
+- A recovery a sweep verified in this tick outranks the watcher's earlier
+  verdict. The sweeps run after the watcher, so `cli.py` collects their
+  `unblocked` actions and `rate_limit.reconcile_recovered` drops those
+  deployments from the report (recording `recovery_sweep_unblocked` in
+  `cleared`) before `unavailable_ids` and `plan_drift` run; `plan_drift`
+  counts them as returning groups. Conversely, a healthy run's exclusion
+  lists are its own measurements: `rate_limit.overlay_stored` falls back to
+  the persisted lists only when the episode save (or read) failed, so a
+  preview's fresh `not_recovering` verdict reaches the plan instead of being
+  replaced by the stale saved list.
 
 ## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
 
@@ -673,6 +782,36 @@ deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
 `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
 works under cron/headless shells.
 
+## Workstream A: recover capacity without alias or label artifacts
+
+- A CLIProxy deployment cannot prove a direct pinned request while LiteLLM
+  marks it blocked: the gateway answers `currently paused` before calling the
+  upstream. A recovery sweep must health-check first, provisionally unblock,
+  retry only the replica-reload `paused` response, require the exact serving-ID
+  and a nonempty answer, then clear ownership markers after readback. Any other
+  failure re-blocks it. Alias rows can repeat a target's deployment ID, so a
+  retired redirect name must not protect the target by ID.
+- A group-level probe does not identify which deployment failed. If the group
+  answer fails, ask every live deployment separately and block only the
+  deployments that fail; if they all answer, preserve them. Keep one when all
+  fail, so a transient group answer never empties a route.
+- `classification_prompt`, `tier_definitions`, `classification_examples`,
+  `fallback_tier`, `tiers`, and `tier_model_configs` describe one compiled map.
+  Build prompt sentences from the published tier list and reject any mismatch
+  before the first gateway PATCH.
+- Generated public model names never gain a numeric collision counter. On a
+  collision, preserve the full upstream identity in an escaped qualifier; if
+  that identity is itself occupied, refuse the ambiguous create. Keep provider
+  suffixes out of public identity and keep already-owned public names stable.
+- A router label is an operator choice, not a gateway built-in. Detect router
+  rows from their complexity-router configuration or `auto_router/` route, and
+  derive watched/excluded router names from those rows. Do not infer managed
+  routers from an `auto*` prefix when registry evidence is available.
+- An effort-suffixed group (`-high`, `-low`, `-medium`, `-xhigh`, `-max`,
+  `-minimal`) is the same role family as its measured base group only when that
+  base group exists in the same roster. Apply that identity in both the ranked
+  source de-duplication and the role LP; a standalone model whose name ends in
+  one of those tokens remains distinct.
 ## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
 
 Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as
@@ -685,5 +824,193 @@ both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
 (`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
 resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
 and `--watch` bypasses its fingerprint skip so recovered models re-enter the
-pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
-on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.
+pool automatically on the very next tick. Cron runs from the dedicated
+production checkout `~/auto-router-pool-production` on `main`, so the
+development checkout's branch can never stop a tick.
+
+## A published field name is matched by case, not spelling (ADR 0020 addendum)
+
+AA renamed `frontierCode20` to `frontiercode20` without changing the eval, and
+the exact-key `TASK_FIELDS` lookup measured `code` 0/73 on every tick, so every
+tier that needs `code` was withheld. `aa._task_scores` matches exact case first,
+then any case, and stores the canonical name. A cache-shape change that the
+cached `numeric` can already answer is upgraded in place (`aa._upgrade`) and
+answers at once. It is marked `upgraded_from` and owes one refetch for the rows
+the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
+oldest first: a schema bump that refetches every page in one tick is an AA fetch
+storm.
+
+## Workstream B: a short tier widens by a reported relaxation, bounded below
+
+A tier shorter than `policy.tier_min_members` is no longer withheld outright.
+`assign.relax_members` restates the tier as one elastic MILP
+(`optimize.relax_membership`) and gives way in a fixed, reported order: the
+score cell's ceiling first, then the tier's price-per-index cap (cost policy),
+then the quality floor. Every relaxation lands in the plan's
+`tier_relaxations` with its amount; a shortfall nothing can close is
+`unrelaxable` and names the safety rule that caused it.
+
+- **Safety rows are never relaxed.** Contract rejection, `availability_zero`,
+  unsupported effort, a missing measurement and an operator `quality_floors`
+  value are banned columns. A member the strict program admitted is `fixed`
+  and keeps its rung.
+- **A floor relaxes only down to the next measured anchor below it.**
+  `tiers._cut_floor_below` gives a bound of zero when no anchor is below (the
+  budget tier is the pool's bottom). An unbounded slack admitted a 40-point
+  model into a 90-point tier in the first draft. The frontier counts an anchor
+  *equal* to its floor as the tier beneath (`inclusive=True`): on a two-model
+  roster the premium anchor equals the frontier floor, and the strict-below
+  rule let the budget model fall through into the frontier.
+- **The strict cell is unchanged.** The draft also moved every tier's ceiling
+  to the next stronger anchor, which widened tiers that were not short and
+  reported nothing. The ceiling stays `floor + _score_spread`; only a short
+  tier widens, and only through the relaxation report.
+- **Thresholds live in `policy.py`.** `$AUTO_POOL_POLICY` names a JSON file;
+  unknown keys and invalid values raise `PolicyError` with the field name.
+  `tests/test_policy.py` parses `assign`, `tiers` and `optimize` and fails on a
+  numeric threshold literal (module constant, `band=`-style keyword or default,
+  or comparison). Binary rounding (`> 0.5`) and the MILP status code are the
+  only allowed literals.
+- **A deployment's rate may sit on `litellm_params`.** LiteLLM enforces
+  `rpm`/`tpm` from either `model_info` or `litellm_params`. Reading only
+  `model_info` reported 0 RPM for the live tier members, whose only RPM
+  (nemotron, 20 and 40) is on `litellm_params`. `limits.usable_capacity` reads
+  both, counts one shared allowance (same credential or endpoint plus the same
+  upstream model) once, and names blocked and unmeasured deployments by id.
+  The plan reports the figure per router `before` (live map) and `after`
+  (planned map).
+- **A widened tier gets the normal managed handoff.** With two members,
+  `ensure_tier_fallbacks` adds its leaf-group handoff between them; the `auto`
+  router itself still carries no group-level fallback.
+- **Temperature is never a tier setting.** A deployment inherits it from a
+  sibling only through `extra_catalogs.INHERIT_PARAM_FIELDS` and declares
+  support through `supported_openai_params`. `tiers.build` emits only
+  `reasoning_effort` and `allowed_openai_params`, and a test pins that.
+
+## GitHub CLI check polling
+
+- Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
+- Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
+- Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
+
+## A withdrawn route is purged even when it is still registered (ADR 0020)
+
+A pinned tool probe that answers 400 with a body naming a missing model
+(`client.MODEL_GONE_MARKERS`: `unknown provider for model`, `model_not_found`,
+`does not exist`, ...) is a withdrawal like a 404: `tool_verify._missing`
+confirms it with a second pinned probe, deletes, reads back and writes the
+removal ledger. LiteLLM's own `400 ... no healthy deployments for this model`
+(`client.LITELLM_BLOCK_CONDITION`) is router state, never a tool verdict and
+never a deletion. The ledger now stores the withdrawn `litellm_params.model`
+routes per group, and every refresh runs `catalog.purge_removed` before
+discovery: it deletes only rows whose route the ledger recorded (a sibling on
+another route survives), reports legacy name-only entries as `unverified`,
+never touches a router, and keeps the ledger entry. The plan output carries
+`purge_removed`.
+
+## Workstream D: Headroom balance across hosts (ADR 0019)
+
+- Headroom is the `headroom-ai` compression proxy behind the LiteLLM
+  `headroom-compression` guardrail. It is reached through the Traefik `headroom`
+  entrypoint, and the Traefik file's `headroom` service is the only inventory of
+  instances. Add or remove a host by editing that list through
+  `--headroom-servers`, not by hand and not in code.
+- `--headroom-servers ... --apply` refuses an added server that does not answer
+  `/health` as healthy and ready. It backs the file up beside itself, rewrites
+  only the server lines, and reads the list back. A removed server is never
+  checked.
+- `--headroom-check` reports health of each instance and of the entrypoint, the
+  split measured from the Traefik access log, and a `server_without_traffic`
+  problem when a listed instance gets no requests while a sibling has at least
+  20. Judge balance from this report, not from the server list.
+- `/v1/retrieve` is loopback-only in Headroom 0.43.1 and no proxy token is set, so
+  CCR retrieval does not reach any instance through Traefik. Do not report a
+  retrieval failure as a balancer fault until that is fixed.
+- The `retry` middleware is for transport failures only. It is safe here because
+  `/v1/compress` is a pure function of its body.
+- Never put a host address or a secret in the repository or in the compose
+  definition for this service. The remote container's environment holds
+  `HEADROOM_*` settings only, with no API key.
+
+## A scheduled readback is judged as a set of exact instants (ADR 0017)
+
+`promotion.scheduled_receipt` is a function of the receipts, never of their
+order or of the Python version. `promoted_at` and every scheduled `started_at`
+must carry a UTC offset; `validate_plan` rejects an unreadable `promoted_at`
+before `promote` touches anything. Instants are compared exactly, with the
+fraction parsed as a rational, because `datetime.fromisoformat` truncates past
+microseconds on 3.11+ and refuses them on 3.10. A malformed scheduled row fails
+closed. Receipts tied at the earliest instant are verified only if all prove the
+plan; otherwise the cause is reported as the full set, or `equal_earliest_conflict`
+when they disagree, and no single receipt is selected. Do not invent a run id or
+sequence tiebreak the receipt contract does not carry.
+
+## Remaining quota is a dimension, not a post-exhaustion signal (ADR 0025)
+
+- Every allocation program (roles, tier membership and fallback order,
+  classifier, default, micro) charges a quota-governed model
+  `expected USD * scarcity`, where `scarcity = max(1, (time to reset /
+  window) / remaining)` from the live OAuth probe (`quota.py`,
+  `cli.quota_scarcity`). Pace above 1 conserves starting now; measured
+  zero is `x = 0`; a surplus never discounts below list price.
+- A governed model with no measurement is charged the pool maximum
+  scarcity, or barred when nothing is measured (`quota_unmeasured`).
+  Never treat missing quota as unlimited, and never add a model-name or
+  price literal to do quota work: the reading is measured per tick and
+  reported as `quota_scarcity`.
+
+## Construct measurement counts, and a partial plan publishes (ADR 0026)
+
+- A model with a construct vector and no aggregate index is measured. It
+  enters roles, membership, placement, classifier, default and micro on
+  its construct coordinates. Never discard it as unrated, and never
+  synthesize an aggregate score from constructs. On an aggregate floor it
+  is missing the aggregate coordinate, which is a different report.
+- Anchor ranks belong to the full measured population
+  (`anchor_ladders` in `assign.roles`, built in `cli.py` from the
+  reference population). A thin available roster never clamps a floor to
+  its weakest model. Budget stays the weakest available measured model.
+  A role whose floor cannot be reached stays unfilled and is named.
+- Free quota is governed quota. An unmeasured free model is charged the
+  largest measured scarcity or the measured demand to capacity ratio,
+  whichever is larger, and is ineligible when neither is measured
+  (`quota.compile_scarcity`). The free set is read before the role
+  program runs.
+- The classifier and the default are selected on the budget tier
+  instruction floor (`instruction_floor`). No instruction measurement
+  means no proof of rubric following, whatever the aggregate index says.
+  Operator quality floors stay hard during relaxation.
+- Publish a partial plan instead of retaining the previous live map:
+  construct tiers are kept, the aggregate scale fills only missing
+  tiers, and `tiers.fill_missing_tiers` fills the rest from the solved
+  roles with a `partial_tier_fill` gap record per tier. Refuse the tick
+  only when no router can publish. The summary `partial_plan` field names
+  missing roles, partial fills and refused routers. The fill runs for
+  every router in the plan, not only a router below the minimum tier
+  count: gating it on publishability left `auto` without its code and
+  complex-coding tiers and `auto-classify` without COMPLEX on
+  2026-12-29, while routers below the gate filled every tier.
+- A rung with no measured price is banned, not free, in the role
+  program and in classifier and default selection. Pricing it at zero
+  made an unpriced model the cheapest classifier and default on
+  2026-12-29. A model measured as free is the exception in classifier
+  and default selection, on the same terms as tier membership; a free
+  model enters a role only with a measured zero price.
+- The LLM classifier is probed with a real rubric question at its
+  published effort before selection is final (ADR 0028). A group that
+  fails is banned for that run and the solve runs again; publishing an
+  unprobed classifier disabled tiering on 2026-12-29 while the plan
+  looked applied.
+- Effort adaptation is the reason `auto` exists (ADR 0027). A tier is a
+  task kind at an effort band (`tiers.TIER_EFFORT_CAPS`); a model with a
+  measured rung inside the band never publishes above it, a partial fill
+  answers at the band, and tier floors are the anchor measured at the
+  band, never the population peak. An easy request answered by an
+  advanced model at high effort is a principle violation
+  (`tests/test_effort_adaptive.py`). Excess effort is cost, priced by
+  the measured reasoning multiplier, never a benefit.
+- Quota scarcity charges the measured burn rate, not only the calendar
+  pace: `scarcity = max(1, pace, burn)` with
+  `burn = (used / elapsed) / (remaining / time to reset)` (`quota.py`).
+  On 2026-12-29 the Pro window reached 68% in 87 minutes; pace priced
+  about 3x, the measured burn more than 200x.

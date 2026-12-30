@@ -315,6 +315,21 @@ def router_member_names(row: dict) -> list[str]:
     return list(dict.fromkeys(members))
 
 
+# A complexity router is answered by LiteLLM itself, not by one upstream
+# deployment, so it serves every text surface the gateway translates to a
+# tier member: OpenAI chat, OpenAI Responses and Anthropic Messages all
+# return 200 for the published auto routers. Publishing only
+# ``/v1/chat/completions`` (the value a chat-mode registration starts with)
+# under-reports that range, and a client that filters models by
+# ``supported_endpoints`` then hides the router from its Responses and
+# Messages pickers even though both routes work.
+ROUTER_SUPPORTED_ENDPOINTS = [
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+]
+
+
 def router_metadata_pass(
     client,
     rows: list[dict],
@@ -327,7 +342,11 @@ def router_metadata_pass(
     fields and measured traffic rates describe some other row. LiteLLM's update
     endpoint merges ``model_info`` and ignores null deletion, so foreign fields
     are overwritten with neutral values instead of removed: no tool support, an
-    unknown tool claim with a router reason, and no parameter list.
+    unknown tool claim with a router reason, and no parameter list. The one
+    capability a router does own is its endpoint surface, so
+    ``supported_endpoints`` is published as the full text range in
+    ``ROUTER_SUPPORTED_ENDPOINTS`` instead of the chat-only list a
+    registration starts with.
 
     An uncapped router (``rpm``/``tpm`` unset) is never given a ceiling here —
     stamping a member's stated limit onto a router that also dispatches to
@@ -379,6 +398,9 @@ def router_metadata_pass(
             if field in info and info.get(field) != value:
                 clean[field] = value
                 changed_fields.append(field)
+        if info.get("supported_endpoints") != ROUTER_SUPPORTED_ENDPOINTS:
+            clean["supported_endpoints"] = list(ROUTER_SUPPORTED_ENDPOINTS)
+            changed_fields.append("supported_endpoints")
         router_name = str(row.get("model_name") or "")
         measured_map = limits or {}
         for field in ("rpm", "tpm"):
@@ -1124,14 +1146,35 @@ def exempt_router_cooldowns(client, rows: list[dict], home: Path,
     }
 
 
-def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) -> dict:
-    """Cap pooled cooldowns, and clear one only after two real answers."""
+def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False,
+                     cap_only: bool = False) -> dict:
+    """Cap every deployment cooldown, and clear a pooled one only after two real answers.
+
+    The cap used to cover only bridge (pooled) deployments, on the theory that
+    a bridge Retry-After measured in days was the artefact to shorten. The
+    same benching happens without a bridge: the router-wide cooldown_time
+    (245s, tuned from p95 latency) plus a zero allowed-fails policy for rate
+    limits means one upstream 429 benches a direct deployment for 245s. When
+    that deployment is a tier's only member, every request in the tier answers
+    429 for four minutes and clients retry in lockstep at the announced
+    horizon (2026-12-29 17:07 KST: sixteen Hermes sessions rate-limited at
+    once, all told to retry in 245 seconds). A rate limit is a per-minute
+    budget, so the deployment only has to wait out the minute; COOLDOWN_CAP
+    keeps the backoff without removing the tier. Blocked deployments stay
+    with quarantine, and routers keep their own exemption. The probe-clear
+    below stays pooled-only: probing every group on this cadence would spend
+    the quota the cap is protecting.
+    """
     selected = {
         (row.get("model_info") or {}).get("id"): row
         for row in rows
-        if pooled(row.get("litellm_params") or {})
-        and not (row.get("model_info") or {}).get("blocked")
+        if not (row.get("model_info") or {}).get("blocked")
         and (row.get("model_info") or {}).get("id")
+        and not is_router(row)
+    }
+    pooled_selected = {
+        identifier: row for identifier, row in selected.items()
+        if pooled(row.get("litellm_params") or {})
     }
     to_patch = [
         row for row in selected.values()
@@ -1169,7 +1212,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     results = []
     if not apply:
         return {
-            "pooled_deployments": len(selected),
+            "pooled_deployments": len(pooled_selected),
+            "capped_deployments": len(selected),
             "changed_this_run": len(to_patch),
             "would_change": [row["model_info"]["id"] for row in to_patch],
             "cleared": 0,
@@ -1179,7 +1223,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
         config = redis_config(REDIS_CONF)
     except (OSError, KeyError, IndexError):
         return {
-            "pooled_deployments": len(selected),
+            "pooled_deployments": len(pooled_selected),
+            "capped_deployments": len(selected),
             "changed_this_run": len(changed),
             "verified": verified,
             "cleared": 0,
@@ -1189,8 +1234,12 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     # The names come from the roster: a pooled deployment this host owns is the
     # only cooldown that is ours to clear, and naming models here would go stale
     # the next time the pool changes.
-    for name in sorted({row["model_name"] for row in selected.values()}):
-        candidates = [row for row in selected.values() if row["model_name"] == name]
+    # cap_only skips the probe-clear below: an upstream Retry-After can
+    # rewrite a capped TTL back to minutes within one 30-minute cadence
+    # (k-exaone_v2.5 back to 215s on 2026-12-29), so the TTL cap runs on a
+    # five-minute cadence while probing stays at thirty.
+    for name in sorted({row["model_name"] for row in pooled_selected.values()}) if not cap_only else []:
+        candidates = [row for row in pooled_selected.values() if row["model_name"] == name]
         if not candidates:
             continue
         row = min(candidates, key=lambda item: (item.get("litellm_params") or {}).get("order", 1))
@@ -1305,7 +1354,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
             "capped_to": COOLDOWN_CAP,
         })
     return {
-        "pooled_deployments": len(selected),
+        "pooled_deployments": len(pooled_selected),
+        "capped_deployments": len(selected),
         "changed_this_run": len(changed),
         "verified": verified,
         "cleared": sum(record["cleared"] for record in results),

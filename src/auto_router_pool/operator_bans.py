@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .catalog import strip_routing_suffix
 
 MARKER = "auto_pool_manual_block"
 DEFAULT_FILENAME = "auto-pool-bans.json"
@@ -35,11 +34,15 @@ def load(path: Path) -> set[str]:
 
 
 def upstream_banned(banned, upstream) -> bool:
-    """Match an upstream id exactly, or its public tail."""
+    """Match an upstream id exactly, or its provider-qualified tail.
+
+    A routing suffix is not an identity, so ``model`` never matches
+    ``vendor/model-openrouter``; ban that id (or its tail) to exclude it.
+    """
     if not banned or not isinstance(upstream, str):
         return False
     tail = upstream.rsplit("/", 1)[-1]
-    return upstream in banned or tail in banned or strip_routing_suffix(tail) in banned
+    return upstream in banned or tail in banned
 
 
 def matching(rows: list[dict], banned: set[str]) -> list[dict]:

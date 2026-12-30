@@ -44,6 +44,35 @@ different key.
 - read the reviewed revision;
 - reports both an applied digest and a read-back digest equal to the plan.
 
+The plan's `promoted_at` and every scheduled `started_at` must carry a UTC
+offset (`Z` or `+/-HH:MM`). A fraction of a second is read exactly, in extended
+`HH:MM:SS.f` form only; a fraction of the offset (`+01:00:00.5`) is refused.
+Receipts are compared by instant, not by text, so `10:01:00Z` and
+`19:01:00+09:00` are the same moment.
+
+How to read the result (`verified`, `reason`, `receipt`):
+
+| Situation | `verified` | `reason` | `receipt` |
+| --- | --- | --- | --- |
+| earliest run proves the plan (or several tied at the earliest instant all do) | true | `ok` | the receipt |
+| no scheduled run at or after the promotion | false | `no_scheduled_run` | none |
+| earliest run fails, alone | false | its causes joined by `+` | that receipt |
+| runs tied at the earliest instant all fail | false | every distinct cause joined by `+`, in the order `exit_status`, `revision`, `applied_digest`, `readback_digest` | none |
+| runs tied at the earliest instant disagree (some prove the plan, some do not) | false | `equal_earliest_conflict` | none |
+| a scheduled row's `started_at` cannot be read | false | `scheduled_start_invalid` | none |
+| a row is not an object, or the collection is not iterable | false | `scheduled_receipt_invalid` | none |
+
+- A tie is judged as a set, so the answer never depends on the order the
+  receipts were listed. No run id or sequence number is used to break a tie;
+  the receipt contract does not carry one.
+- An unreadable start or row fails closed even when a later run succeeded,
+  because the unreadable one could be the earliest. Fix the receipt source and
+  read again; do not drop the row to get a pass.
+- `equal_earliest_conflict` is not a pass. Read the tied runs yourself, and
+  keep the incumbent until one scheduled run unambiguously proves the plan.
+- An unreadable `promoted_at` is refused earlier: `promotion.validate_plan`
+  raises `promotion_start_invalid` before `promote` reads or writes anything.
+
 GitHub runs scheduled workflows on the latest commit of the default branch and
 may delay them under load; it disables them after 60 days without repository
 activity. The operator waits for the next natural run. **Do not force-run the

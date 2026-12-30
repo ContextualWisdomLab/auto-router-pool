@@ -234,3 +234,20 @@ def test_marker_is_set_before_block_so_block_fail_propagates():
     assert client.calls[0][1] == {"model_info": {operator_bans.MARKER: True}}
     assert client.marker_seen_at_block is True
     assert client.marker_persisted is True
+
+
+def test_a_ban_never_matches_a_distinct_upstream_id_by_a_name_suffix():
+    # A suffix is not an identity (AGENTS.md): banning ``model`` must not block
+    # ``vendor/model-openrouter`` or ``vendor/model:free``, which are different ids.
+    for upstream in ("vendor/model-openrouter", "model-nim", "vendor/model-bedrock",
+                     "vendor/model-2", "vendor/my-model", "modelx"):
+        distinct = {"model_name": "other",
+                    "model_info": {"id": "d", "lmstudio_model_id": upstream,
+                                   "credential_auto_sync_model_id": upstream}}
+        assert operator_bans.matching([distinct], {"model"}) == [], upstream
+        assert not operator_bans.upstream_banned({"model"}, upstream), upstream
+    # Exact identity still matches: the full id, or its provider-qualified tail.
+    assert operator_bans.upstream_banned({"vendor/model-openrouter"}, "vendor/model-openrouter")
+    assert operator_bans.upstream_banned({"model-openrouter"}, "vendor/model-openrouter")
+    assert operator_bans.upstream_banned({"model:free"}, "vendor/model:free")
+    assert not operator_bans.upstream_banned({"model"}, "vendor/model:free")

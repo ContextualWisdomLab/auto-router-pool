@@ -31,6 +31,8 @@ class FakeClient:
 
 
 def row(name, identifier, **params):
+    if name in {"auto", "auto-classify", "auto-strix", "auto-advisor"}:
+        params.setdefault("complexity_router_config", {"tiers": {}})
     return {
         "model_name": name,
         "litellm_params": params,
@@ -190,6 +192,51 @@ class CooldownTest(unittest.TestCase):
             ["/model/d1/update", "/model/d2/update"],
         )
         self.assertTrue(backups)
+
+
+class DirectCooldownCapTest(unittest.TestCase):
+    """A direct deployment benches for the router cooldown, not just a bridge.
+
+    2026-12-29 17:07 KST: a tier whose only member was a direct NVIDIA
+    deployment answered 429 for 245 seconds after one upstream rate limit,
+    and sixteen client sessions retried in lockstep at that horizon.
+    """
+
+    def rows(self):
+        direct = row("nemotron-x", "d1", model="hosted_vllm/nvidia/nemotron-x",
+                     litellm_credential_name="nvidia")
+        blocked = row("nemotron-x", "d2", model="hosted_vllm/nvidia/nemotron-x")
+        blocked["model_info"]["blocked"] = True
+        router = row("auto", "r1")
+        return [direct, blocked, router]
+
+    def test_preview_selects_direct_but_not_blocked_or_router(self):
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as home:
+            result = maintenance.repair_cooldowns(client, self.rows(), Path(home))
+        self.assertEqual(result["capped_deployments"], 1)
+        self.assertEqual(result["pooled_deployments"], 0)
+        self.assertEqual(result["would_change"], ["d1"])
+        self.assertEqual(client.calls, [])
+
+    def test_apply_caps_direct_without_probing_it(self):
+        rows = self.rows()
+        info = json.loads(json.dumps(rows))
+        info[0]["model_info"]["cooldown_time"] = maintenance.COOLDOWN_CAP
+        client = FakeClient(info=info)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(maintenance, "redis_config", return_value={}), \
+                mock.patch.object(maintenance, "redis_command", return_value=-2), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            result = maintenance.repair_cooldowns(
+                client, rows, Path(home), apply=True
+            )
+        self.assertEqual(
+            [call[1] for call in client.calls if call[0] == "PATCH"],
+            ["/model/d1/update"],
+        )
+        self.assertTrue(result["verified"])
+        probe.assert_not_called()
 
 
 class CooldownIdsTest(unittest.TestCase):
@@ -515,10 +562,6 @@ class RouterCooldownTest(unittest.TestCase):
         self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CooldownCapTest(unittest.TestCase):
     """Capping must not overwrite a cooldown the gateway wrote meanwhile."""
 
@@ -530,7 +573,7 @@ class CooldownCapTest(unittest.TestCase):
         "model_info": {"id": "dep-a", "cooldown_time": maintenance.COOLDOWN_CAP},
     }
 
-    def run_cap(self, current_value):
+    def run_cap(self, current_value, cap_only=False):
         seen = []
 
         def fake_redis(*args, config=None, **kwargs):
@@ -546,9 +589,11 @@ class CooldownCapTest(unittest.TestCase):
         with mock.patch.object(maintenance, "redis_config", return_value={}), \
                 mock.patch.object(maintenance, "redis_command", side_effect=fake_redis), \
                 mock.patch.object(maintenance, "_probe_fixture",
-                                  return_value={"passed": True}):
+                                  return_value={"passed": True}) as probe:
+            self.probe = probe
             report = maintenance.repair_cooldowns(
-                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True
+                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True,
+                cap_only=cap_only,
             )
         return report, seen
 
@@ -567,6 +612,32 @@ class CooldownCapTest(unittest.TestCase):
             report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
         )
         self.assertNotIn("capped_to", report["capped"][0])
+
+    def test_cap_only_caps_without_probing(self):
+        # The five-minute cadence must not spend quota on recovery probes;
+        # it only shortens TTLs an upstream Retry-After rewrote.
+        report, _ = self.run_cap(
+            current_value='{"cooldown_time": 86400}', cap_only=True)
+        self.probe.assert_not_called()
+        self.assertEqual(report["capped"][0]["capped_to"], maintenance.COOLDOWN_CAP)
+
+    def test_cap_only_still_needs_redis_for_the_ttl_cap(self):
+        # Cap-only skips the probes, not Redis: shortening the TTL is Redis
+        # work, so an unreadable Redis config must stay an explicit error
+        # instead of a silent success that leaves the TTL at minutes.
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(
+                    maintenance, "REDIS_CONF", Path(home) / "missing.conf"
+                ), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            report = maintenance.repair_cooldowns(
+                FakeClient(), [dict(self.ROW)], Path(home), apply=True,
+                cap_only=True,
+            )
+        probe.assert_not_called()
+        self.assertEqual(report["error"], "redis_config_unavailable")
+        self.assertEqual(report["cleared"], 0)
+
 
 class SupportedParametersTest(unittest.TestCase):
     def test_exact_match_precedes_normalized_suffix_and_provider_values(self):
@@ -705,6 +776,112 @@ class SupportedParametersTest(unittest.TestCase):
             model_info = client.info[0]["model_info"]
             self.assertEqual(model_info["supports_reasoning"], True)
             self.assertEqual(model_info["supported_parameters"], ["tools"])
+
+    def test_a_failed_fetch_serves_only_a_readable_cache_from_the_same_source(self):
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "x", "supported_parameters": ["tools"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            same = parameter_sources.refresh(home, url="https://a.test/models",
+                                             fetcher=offline, now=10**9)
+            self.assertTrue(same["stale"])
+            self.assertEqual(same["models"], 1)
+            other = parameter_sources.refresh(home, url="https://b.test/models",
+                                              fetcher=offline, now=100)
+            self.assertFalse(other["cached"])
+            self.assertEqual(other["models"], 0)
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.refresh(home, url="https://a.test/models",
+                                                   fetcher=offline, now=100)
+            self.assertFalse(unreadable["cached"])
+
+    def test_enrich_applies_only_a_cache_that_refresh_would_accept(self):
+        # refresh() and enrich() must agree on cache validity: a cache from
+        # another source, or one with an unreadable stamp, is not evidence.
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "openai/gpt-6", "supported_parameters": ["tools"]}]}
+        reasoning = {"openai": {"models": {"gpt-6": {"reasoning": True}}}}
+        rows = [row("gpt-6", "route-id", model="openai/gpt-6")]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            other = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                             url="https://b.test/models",
+                                             fetcher=offline, now=100)
+            self.assertEqual(other["changes"], [])
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                                  url="https://a.test/models",
+                                                  fetcher=offline, now=100)
+            self.assertEqual(unreadable["changes"], [])
+
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: reasoning,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            path = home / parameter_sources.REASONING_CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            stale_reasoning = parameter_sources.enrich(
+                FakeClient(), rows, home, apply=True, url="https://a.test/models",
+                fetcher=offline, now=100,
+            )
+            self.assertEqual(stale_reasoning["changes"], [])
+
+    def test_a_non_object_provider_models_value_is_an_unsupported_shape(self):
+        from auto_router_pool import parameter_sources
+        payload = {"a": {"models": ["x"]},
+                   "b": {"models": {"m": {"tool_call": True}}}}
+        with self.assertRaisesRegex(ValueError, "unsupported_source_shape"):
+            parameter_sources.parse(payload, source="s", fetched_at="now")
+
+    def test_a_failed_reasoning_patch_still_backfills_parameters(self):
+        from auto_router_pool import parameter_sources
+
+        class RefusingReasoning(FakeClient):
+            def __init__(self):
+                super().__init__(info=[{"model_info": {"id": "route-id"}}])
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                if "supports_reasoning" in body["model_info"]:
+                    return {"error_status": 500}
+                self.info[0]["model_info"].update(body["model_info"])
+                return {}
+
+        payloads = {
+            parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                "supported_parameters": ["tools"]}]},
+            parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                "reasoning": True}}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            client = RefusingReasoning()
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                Path(directory), apply=True, now=100,
+                fetcher=lambda source: payloads[source],
+            )
+        actions = [change["action"] for change in report["changes"]]
+        self.assertEqual(actions, ["failed_reasoning", "updated"])
+        self.assertEqual(client.info[0]["model_info"]["supported_parameters"], ["tools"])
+        self.assertEqual(report["readback"], {"route-id": True})
 
     def test_malformed_source_fails_closed_and_expiry_refetches(self):
         from auto_router_pool import parameter_sources
@@ -846,13 +1023,18 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(
             set(changes[0]["fields"]),
             {"rpm", "tpm", "max_tokens", "supports_function_calling",
-             "tool_calling_advertised", "supports_function_calling_source"},
+             "tool_calling_advertised", "supports_function_calling_source",
+             "supported_endpoints"},
         )
         sent = client.calls[0][2]["model_info"]
         self.assertEqual(sent["rpm"], 90)
         self.assertEqual(sent["tpm"], 9000)
         self.assertEqual(sent["max_tokens"], 64000)
         self.assertFalse(sent["supports_function_calling"])
+        self.assertEqual(
+            sent["supported_endpoints"],
+            ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+        )
         self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
         self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
 
@@ -864,6 +1046,9 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         capped_member = row("capped", "m1", model="openai/capped")
         capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
         uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+        uncapped_router["model_info"]["supported_endpoints"] = list(
+            maintenance.ROUTER_SUPPORTED_ENDPOINTS
+        )
 
         client = FakeClient()
         self.assertEqual(
@@ -878,7 +1063,10 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
             "auto", "r2", model="auto_router/complexity_router",
             complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
         )
-        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+        legacy_router["model_info"].update({
+            "rpm": 200, "tpm": 20000,
+            "supported_endpoints": list(maintenance.ROUTER_SUPPORTED_ENDPOINTS),
+        })
 
         class PatchClient(FakeClient):
             def patch(self, path, body):
@@ -912,3 +1100,63 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(legacy_router["model_info"]["rpm"], 500)
         self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
+
+    def test_router_metadata_publishes_full_router_endpoint_range(self):
+        # Every published auto router answers chat, Responses and Messages,
+        # so a chat-only (or missing, or foreign) supported_endpoints list
+        # under-reports the router and clients filtering by endpoint hide
+        # it from the other two surfaces. Members keep their own list.
+        names = [
+            "auto", "auto-classify", "auto-strix", "auto-advisor",
+            "auto-strix-attack", "auto-strix-defense",
+        ]
+        rows = [row("member", "m1", model="openai/member")]
+        rows[0]["model_info"]["supported_endpoints"] = ["/v1/chat/completions"]
+        for index, name in enumerate(names):
+            router = row(
+                name, f"r{index}", model="auto_router/complexity_router",
+                complexity_router_config={
+                    "tiers": {"T": ["member"]}, "default_model": "member",
+                },
+            )
+            if name == "auto-advisor":
+                pass  # missing entirely: still published, not left unknown
+            elif name == "auto-strix-defense":
+                router["model_info"]["supported_endpoints"] = ["/v1/embeddings"]
+            else:
+                router["model_info"]["supported_endpoints"] = [
+                    "/v1/chat/completions"
+                ]
+            rows.append(router)
+
+        class Client(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                identifier = path.split("/")[2]
+                for item in rows:
+                    if item["model_info"]["id"] == identifier:
+                        item["model_info"].update(body["model_info"])
+                return {}
+
+        client = Client()
+        changes = maintenance.router_metadata_pass(client, rows, apply=True)
+        self.assertEqual([change["model"] for change in changes], names)
+        for change in changes:
+            self.assertEqual(change["fields"], ["supported_endpoints"])
+        self.assertEqual(len(client.calls), len(names))
+        for _, _, body in client.calls:
+            self.assertEqual(
+                body["model_info"]["supported_endpoints"],
+                ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+            )
+        self.assertEqual(
+            rows[0]["model_info"]["supported_endpoints"],
+            ["/v1/chat/completions"],
+        )
+        # Idempotent: a router already publishing the full range is left
+        # alone, so the tick does not patch it every run.
+        self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

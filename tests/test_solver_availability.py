@@ -70,3 +70,7 @@ class SolverAvailabilityTest(unittest.TestCase):
                              "role_assignment_solver_unavailable")
             self.assertEqual(client.mock_calls, [])
             self.assertFalse((Path(home) / "auto-pool-state.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

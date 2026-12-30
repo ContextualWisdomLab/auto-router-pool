@@ -107,7 +107,9 @@ def atomic(path: Path, value) -> None:
     """Write JSON through a sibling temp file, so a reader never sees half."""
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as handle:
+        # ensure_ascii=False keeps ids readable, so the encoding is named:
+        # every reader decodes UTF-8, whatever the locale default is.
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(temporary, path)
@@ -122,19 +124,55 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
-    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs."""
+    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs.
+
+    Every shape of the catalogue payload is validated before anything is read
+    from or written to it: a non-dict payload, missing or non-list ``items``,
+    non-dict members, members without a string id, and duplicate ids all
+    produce a bounded sanitized error record instead of raising.
+    """
     payload = client.get(CURSOR_CLOUD_PATH)
-    if payload.get("error_status") is not None:
-        return {"error": f"http_{payload['error_status']}"}
+    if not isinstance(payload, dict):
+        return {"error": "invalid_cursor_cloud_catalog"}
+    status = payload.get("error_status")
+    if status is not None:
+        # The upstream text is untrusted: reflect only a fixed token.
+        return {"error": "http_" + str(status) if isinstance(status, int) and 100 <= status <= 599
+                else "http_error"}
     items = payload.get("items")
     if not isinstance(items, list) or not items:
-        raise ValueError("expected the real Cursor cloud catalog, not local models")
-    ids = [item["id"] for item in items]
+        return {"error": "invalid_cursor_cloud_catalog"}
+    ids = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+        ):
+            return {"error": "invalid_cursor_cloud_catalog_entries"}
+        ids.append(item["id"])
     if len(ids) != len(set(ids)):
-        raise ValueError("duplicate Cursor cloud model ids")
+        return {"error": "duplicate_cursor_cloud_model_ids"}
     path = home / "cursor-cloud-model-catalog.json"
-    previous = json.loads(path.read_text()) if path.exists() else {}
-    old = {item.get("id") for item in previous.get("items") or []}
+    previous = {}
+    if path.exists():
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            # Unreadable is not empty: keep the baseline instead of reporting
+            # every id as added and overwriting it.
+            return {"error": "cursor_cloud_snapshot_unreadable"}
+        try:
+            # Undecodable bytes (UnicodeDecodeError is a ValueError) are corrupt
+            # content, the same as malformed JSON.
+            loaded = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            previous = loaded
+    raw_items = previous.get("items")
+    old = {item.get("id") for item in raw_items if isinstance(item, dict)} \
+        if isinstance(raw_items, list) else set()
     new = set(ids)
     atomic(path, {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -565,7 +603,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
     }
     if apply:
         state_path = home / "cursor-chat-model-sync-state.json"
-        state = json.loads(state_path.read_text()) if state_path.exists() else {
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
             "owner": CURSOR_OWNER, "deployments": {},
         }
         if state.get("owner") != CURSOR_OWNER or not isinstance(state.get("deployments"), dict):
@@ -1004,10 +1042,11 @@ def choose_cliproxy_upstream(found, upstreams=None, banned=None) -> str | None:
     """Choose the first operator-configured upstream that the proxy advertises.
 
     Skips any upstream the planner would refuse as banned -- the same
-    ``_model_banned`` matcher, so a ban on the public tail or its
-    routing-suffix-stripped form counts, not only an exact upstream id --
-    so that a banned first upstream does not block the entire route: an
-    advertised unbanned alternative will be selected instead.
+    ``_model_banned`` matcher, so a ban on the public tail counts, not only
+    an exact upstream id -- so that a banned first upstream does not block
+    the entire route: an advertised unbanned alternative is selected instead.
+    A routing suffix is not an identity: banning ``model`` does not ban
+    ``vendor/model-openrouter``.
     """
     if upstreams is None:
         _, upstreams, _, _ = _cliproxy_settings()
@@ -1458,6 +1497,35 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     return tail
 
 
+def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
+    """Escape the full upstream id when a public tail is already occupied.
+
+    Only ASCII lowercase and digits are kept verbatim: an uppercase letter is
+    escaped too, so the generated name survives a later lowercase
+    normalization (``case_normalize_pass``) without two distinct upstream ids
+    merging into one group.
+    """
+    encoded = "".join(
+        char if char in "abcdefghijklmnopqrstuvwxyz0123456789" else f"_{ord(char):x}_"
+        for char in upstream_id
+    )
+    candidate = f"{namespace}-{encoded}"
+    if candidate in occupied or catalog.strip_routing_suffix(candidate) != candidate:
+        raise ValueError(f"{namespace} public identity collision for {upstream_id}")
+    return candidate
+
+
+def lmstudio_identity_name(upstream_id: str, occupied: set[str]) -> str:
+    """A collision-free name from the upstream id, not a numeric counter.
+
+    Escaping each non-alphanumeric character preserves the entire model id and
+    cannot collide with another upstream path whose slashless spelling happens
+    to match. The prefix names the local transport, not a model provider; it
+    is present only when the plain and slashless names are already occupied.
+    """
+    return _identity_name(upstream_id, occupied, "lmstudio")
+
+
 def lmstudio_mode(model: dict) -> str | None:
     """The serving mode LM Studio advertises, when it can be trusted.
 
@@ -1594,7 +1662,11 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         if _model_banned(banned, upstream_id, previous["model_name"] if previous else None):
             continue
         if previous:
-            public = catalog.strip_routing_suffix(previous["model_name"])
+            # Keep the registration's existing public name: re-stripping it
+            # through strip_routing_suffix would turn 'lmstudio-nim' back into
+            # 'lmstudio' and drift every re-plan of this model away from the
+            # name the registry already owns.
+            public = previous["model_name"]
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -1618,15 +1690,25 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
-            # Never append a numeric counter (-2/-3): disambiguate colliding
-            # upstream paths with ``__`` (matching credential auto-sync) and
-            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                if public in by_name or public in allocated:
-                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
-                if public in by_name or public in allocated:
-                    public = f"{public}-{mode.replace('_', '-')}"
+                if "/" in upstream_id:
+                    public = upstream_id.replace("/", "-")
+                    if catalog.strip_routing_suffix(public) != public:
+                        public = upstream_id.replace("/", "__")
+                else:
+                    public = "lmstudio__" + upstream_id
+                # A qualifier can still end in a provider suffix (org__foo-nim).
+                # Escape the full identity rather than publish a different group.
+                if (public in by_name or public in allocated
+                        or catalog.strip_routing_suffix(public) != public):
+                    try:
+                        public = _identity_name(
+                            upstream_id, set(by_name) | allocated, "lmstudio"
+                        )
+                    except ValueError as error:
+                        planned.append(("error", {"model_name": preferred,
+                                                  "detail": str(error)}))
+                        continue
             if _model_banned(banned, upstream_id, public):
                 continue
             allocated.add(public)
@@ -1779,13 +1861,27 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "models": [body["model_name"] for _, body in planned],
         "deleted": [body for action, body in planned if action == "delete"],
     }
+    # A plan-stage name collision refuses one model before anything is written,
+    # so the caller must see it whether or not this run applies; the apply loop
+    # below adds only failures that happened while writing.
+    failures: list[dict] = [
+        # The isolated refusal of one ambiguous model, planned above.
+        {
+            "action": "create", "model": (body or {}).get("model_name"),
+            "detail": str((body or {}).get("detail") or "identity_collision"),
+        }
+        for action, body in planned
+        if action == "error"
+    ]
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
         created = updated = deleted = 0
         # One refused route must not keep the endpoint's other models out of the
         # registry: collect the failures and carry on with the independent ones.
-        failures: list[dict] = []
         for action, body in planned:
+            if action == "error":
+                # Already recorded above, before anything was written.
+                continue
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
                 status = result.get("error_status")
@@ -1818,8 +1914,8 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         report["created"] = created
         report["updated"] = updated
         report["deleted_count"] = deleted
-        if failures:
-            report["failed"] = failures
+    if failures:
+        report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 
@@ -2626,6 +2722,62 @@ def plan_credential_models(
                 owned_by_id.setdefault(uid, []).append(row)
                 owned_stems.setdefault(name, set()).add(uid.split(":", 1)[0])
 
+    # A group the operator registered by hand (a row with no credential
+    # auto-sync ownership) is the operator's target list. When this credential
+    # already serves such a group, discovery must not invent a second public
+    # name on the same credential: the upstream catalogue naming the model
+    # differently (k-exaone) from the operator's registration
+    # (k-exaone_v2.5) created shadow deployments that split routing and were
+    # then paused and unpaused independently of the operator's group.
+    # Sibling expansion of an operator group and updates of owned rows stay
+    # allowed; a credential serving no operator group keeps full discovery.
+    operator_groups = {
+        row["model_name"]
+        for row in existing
+        if (row.get("model_info") or {}).get("credential_auto_sync")
+        != CREDENTIAL_OWNER
+    }
+    # Name equality alone does not make this credential an operator-group
+    # server: an auto-synced row whose public name happens to match another
+    # credential's hand-registered group is still auto-synced. This
+    # credential serves the operator group only through its own hand row,
+    # or through an auto-synced sibling expansion of that exact group
+    # (owned model id equal to the group name, as sibling expansion writes).
+    credential_operator_groups = {
+        row["model_name"]
+        for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name")
+        == credential
+        and row.get("model_name") in operator_groups
+        and (
+            (row.get("model_info") or {}).get("credential_auto_sync")
+            != CREDENTIAL_OWNER
+            or (row.get("model_info") or {}).get(
+                "credential_auto_sync_model_id"
+            ) == row.get("model_name")
+        )
+    }
+
+    def renamed_operator_family(public: str) -> bool:
+        """Catalogue name is a stem variant of an operator group here.
+
+        k-exaone against the operator's k-exaone_v2.5 on the same credential
+        is the same upstream model under a second name, not a new model.
+        Only a version suffix (``_v2.5``, ``-v2``, ``_2.5``) is a rename:
+        a word suffix names a different model, so a hand-registered qwen
+        must not block discovery of qwen-max.
+        """
+        for group in credential_operator_groups:
+            for shorter, longer in ((public, group), (group, public)):
+                if not longer.startswith(shorter):
+                    continue
+                suffix = longer[len(shorter):]
+                if suffix[:1] in ("_", "-", ".") and re.fullmatch(
+                    r"v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*", suffix[1:],
+                ):
+                    return True
+        return False
+
     planned: list[tuple[str, dict]] = []
     planned_orders: dict[str, int] = {}
     allocated: dict[str, str] = {}
@@ -2680,6 +2832,15 @@ def plan_credential_models(
         if public in banned:
             slots += 1
             continue
+        if (
+            not previous
+            and public not in operator_groups
+            and renamed_operator_family(public)
+        ):
+            # Unregistered public name on a credential that already serves an
+            # operator-registered group: never create it.
+            slots += 1
+            continue
         if not previous:
             allocated[public] = stem_id
         same = by_name.get(public, [])
@@ -2727,6 +2888,17 @@ def plan_credential_models(
         if isinstance(caps, list) and "tool_use" in caps:
             info["supports_function_calling"] = True
 
+        if info.get("is_free") is True and not costs:
+            # Declared free is a price, not the absence of one. Writing the
+            # explicit zero keeps the deployment out of the price-less rung
+            # ban and out of the paid billing bucket that a missing price
+            # otherwise implies.
+            costs = {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            }
+            info.setdefault("input_cost_per_token", 0.0)
+            info.setdefault("output_cost_per_token", 0.0)
         params_raw = {
             "model": f"{prefix}/{uid}",
             "custom_llm_provider": custom_provider,
@@ -2799,7 +2971,7 @@ def sync_unused_credentials(
     targets = unused_credential_names(credentials, rows)
 
     state_path = home / "unused-credentials-sync-state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     failed_models: dict[str, dict] = dict(state.get("failed_models") or {})
     failed_creds: dict[str, dict] = dict(state.get("failed_credentials") or {})
 
@@ -3091,10 +3263,22 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if previous is None:
             tail = str(mid).rsplit("/", 1)[-1]
             public = catalog.strip_routing_suffix(tail)
-            base, number = public, 2
-            while public in taken:
-                public = f"{base}-{number}"
-                number += 1
+            # A ban on the plain tail holds even when an existing group has
+            # taken that spelling and the model would get a qualified name.
+            if _model_banned(banned, mid, public):
+                continue
+            if public in taken:
+                # The existing group owns its public spelling. A new stealth
+                # deployment uses the full upstream id, not a counter or a
+                # provider suffix that would make the same model appear scored.
+                # One ambiguous model is refused, not the whole catalogue: the
+                # other models' plans and the withdrawals still apply.
+                try:
+                    public = _identity_name(mid, taken, "stealth")
+                except ValueError as error:
+                    actions.append(("error", {"model_name": tail,
+                                              "detail": str(error)}))
+                    continue
             if _model_banned(banned, mid, public):
                 continue
             taken.add(public)
@@ -3135,7 +3319,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             params = allowed
             changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                        {"model_name": str(previous.get("model_name") or ""),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):
@@ -3206,6 +3390,19 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         "created": 0, "updated": 0, "removed": 0,
         "errors": [],
     }
+    # A plan-stage identity collision refuses one model before anything is
+    # written, so the caller must see the refusal and its cause whether or not
+    # this run applies; the apply loop below adds only failures that happened
+    # while writing.
+    for action, body in actions:
+        if action == "error":
+            # One model whose public identity cannot be built must not abort
+            # the rest of the plan: the refusal is recorded and the other
+            # creates, updates and withdrawals still run.
+            report["errors"].append({
+                "action": "create", "model": (body or {}).get("model_name"),
+                "error": str((body or {}).get("detail") or "identity_collision"),
+            })
     if not apply:
         report["preview"] = [
             {"action": action,
@@ -3217,7 +3414,9 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         atomic(home / "openrouter-stealth-report.json", report)
         return report
     for action, body in actions:
-        if action == "unchanged":
+        if action == "unchanged" or action == "error":
+            # Plan errors are already recorded above, before anything was
+            # written.
             continue
         if body is None:
             raise ValueError("catalogue action has no deployment payload")
@@ -3309,6 +3508,6 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     ):
         try:
             output[name] = call()
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError) as error:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             output[name] = {"error": f"{type(error).__name__}: {str(error)[:160]}"}
     return output

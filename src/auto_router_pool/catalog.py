@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ import urllib.request
 
 from . import capabilities
 from . import jsonstore
+from . import limits
 from . import retirements
 from . import stored_credentials
 
@@ -522,6 +524,11 @@ def _price_entry(prices, *keys) -> dict | None:
 
 
 REMOVED_FILE = "auto-pool-removed.json"
+PENDING_REMOVALS_FILE = "auto-pool-pending-removals.json"
+# Action details that mean a withdrawal could not be settled durably.
+_REMOVAL_FAILURES = frozenset({
+    "removal_intent_unconfirmed", "remove_readback_unavailable",
+})
 # How long a model the upstream answered 404 for is kept out of discovery. A
 # provider that stops serving a model usually restores it (or never does); one
 # day is long enough to stop the add/remove loop a discovery tick would run
@@ -535,32 +542,294 @@ def load_removed(home: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def record_removed(home: Path, names, reason: str) -> dict:
-    """Add names to the removal ledger, keeping the previous entries."""
+def _within_removed_ttl(stamp, moment: datetime) -> bool:
+    """Whether an ISO timestamp is still inside ``REMOVED_TTL_HOURS``."""
+    try:
+        when = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600
+
+
+def _unparsed_endpoint(text: str) -> str:
+    """Identity for an api_base that cannot be reduced safely, without echoing it."""
+
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return "unparsed-sha256-" + digest[:16]
+
+
+def _public_endpoint(api_base) -> str:
+    """``api_base`` reduced to scheme, host, port and a digest of its path.
+
+    The identity is written to the removal ledger and to plan reports, so URL
+    userinfo (``user:pass@``), query values and fragments -- where a token can
+    ride -- are dropped. Two endpoints that differ only in those parts are the
+    same route. A path can carry a token too, but it also tells two endpoints
+    on one host apart, so it is hashed rather than dropped: dropping it would
+    let a withdrawal on one path delete a healthy deployment on another.
+    """
+    text = str(api_base or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return _unparsed_endpoint(text)
+    if not parts.scheme or not host:
+        # Not a URL we can reduce safely; keep it distinct without echoing it.
+        return _unparsed_endpoint(text)
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    endpoint = f"{parts.scheme.lower()}://{netloc}"
+    path = parts.path.rstrip("/")
+    if path:
+        digest = hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()
+        endpoint = f"{endpoint}/path-sha256-{digest[:16]}"
+    if parts.query:
+        digest = hashlib.sha256(parts.query.encode("utf-8", "surrogatepass")).hexdigest()
+        endpoint = f"{endpoint}?query-sha256-{digest[:16]}"
+    return endpoint
+
+
+def route_identity(row: dict) -> str:
+    """Canonical non-secret route identity for one deployment row.
+
+    Includes ``litellm_params.model`` and, when present, its endpoint/credential
+    qualifiers (``api_base``, ``litellm_credential_name``/``model_info.credential``,
+    ``custom_llm_provider``) so two deployments sharing the same model string on
+    different endpoints or credentials are tracked independently. The endpoint
+    carries no userinfo, query, fragment or readable path (``_public_endpoint``),
+    and the credential is its registry name, never its secret.
+    """
+    params = row.get("litellm_params") or {}
+    info = row.get("model_info") or {}
+    model = str(params.get("model") or "").strip()
+    if not model:
+        return ""
+    parts = [model]
+    api_base = _public_endpoint(params.get("api_base"))
+    if api_base:
+        parts.append(f"base={api_base}")
+    credential = str(
+        params.get("litellm_credential_name") or info.get("credential") or ""
+    ).strip()
+    if credential:
+        parts.append(f"cred={credential}")
+    provider = str(params.get("custom_llm_provider") or "").strip()
+    if provider:
+        parts.append(f"provider={provider}")
+    return "|".join(parts)
+
+
+def _active_entry_routes(entry: dict, moment: datetime) -> set[str]:
+    """Withdrawn routes of a single ledger entry that are still inside TTL."""
+    route_at = entry.get("route_at")
+    if isinstance(route_at, dict):
+        return {
+            str(route) for route, stamp in route_at.items()
+            if route and _within_removed_ttl(stamp, moment)
+        }
+    if not _within_removed_ttl(entry.get("at"), moment):
+        return set()
+    return {str(route) for route in (entry.get("routes") or []) if route}
+
+
+def record_removed(
+    home: Path,
+    names,
+    reason: str,
+    routes=None,
+    now: datetime | None = None,
+    at: str | None = None,
+) -> dict:
+    """Add names to the removal ledger, keeping active per-route TTLs.
+
+    ``routes`` maps a group name to the upstream routes
+    (``litellm_params.model``) that were confirmed withdrawn. Each route stores
+    its own timestamp in ``route_at`` so an expired withdrawn route is never
+    re-purged when a sibling route in the same group is withdrawn later.
+    """
     ledger = load_removed(home)
-    stamp = utc_now()
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    stamp = at or (moment.isoformat() if now is not None else utc_now())
+    routes = routes or {}
     for name in names:
-        if name:
-            ledger[str(name)] = {"at": stamp, "reason": reason}
-    jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
+        if not name:
+            continue
+        key = str(name)
+        previous = ledger.get(key) if isinstance(ledger.get(key), dict) else {}
+        route_at: dict[str, str] = {}
+        prev_route_at = previous.get("route_at")
+        if isinstance(prev_route_at, dict):
+            for route, prev_stamp in prev_route_at.items():
+                if route and _within_removed_ttl(prev_stamp, moment):
+                    route_at[str(route)] = str(prev_stamp)
+        else:
+            prev_at = previous.get("at")
+            if _within_removed_ttl(prev_at, moment):
+                for route in previous.get("routes") or []:
+                    if route:
+                        route_at[str(route)] = str(prev_at)
+        for route in routes.get(name, ()):
+            if route:
+                route_at[str(route)] = stamp
+        # An active window is never extended by re-recording the same name:
+        # the first stamp and reason stand, and only a newly withdrawn
+        # route earns its own route_at stamp.
+        active = _within_removed_ttl(previous.get("at"), moment) or bool(
+            _active_entry_routes(previous, moment)
+        ) if previous else False
+        entry: dict = {
+            "at": previous.get("at") if active and previous.get("at") else stamp,
+            "reason": previous.get("reason") if active and not routes.get(name)
+            else reason,
+        }
+        if route_at:
+            entry["routes"] = sorted(route_at)
+            entry["route_at"] = dict(sorted(route_at.items()))
+        ledger[key] = entry
+    if not jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger):
+        raise OSError("removal ledger write unconfirmed; it may already be visible")
     return ledger
+
+
+def load_pending_removals(home: Path) -> dict[str, dict]:
+    """Read delete intents; an unreadable or malformed journal fails closed."""
+    path = Path(home) / PENDING_REMOVALS_FILE
+    if not path.exists():
+        return {}
+    data = jsonstore.read(path, None)
+    if not isinstance(data, dict) or any(
+        not isinstance(key, str) or not isinstance(value, dict)
+        or value.get("deployment") != key
+        or not isinstance(value.get("group"), str) or not value.get("group")
+        or not isinstance(value.get("reason"), str) or not value.get("reason")
+        or not isinstance(value.get("at"), str)
+        or value.get("phase") not in {"prepared", "deleting"}
+        for key, value in data.items()
+    ):
+        raise OSError("removal intent journal unreadable")
+    return data
+
+
+def prepare_removals(home: Path, entries: list[dict]) -> None:
+    """Durably save pending delete identities before sending any delete."""
+    pending = load_pending_removals(home)
+    ledger = load_removed(home)
+    for entry in entries:
+        identifier = entry.get("deployment")
+        if not isinstance(identifier, str) or not identifier or not entry.get("group"):
+            raise OSError("invalid removal intent")
+        previous = pending.get(identifier)
+        old = ledger.get(entry["group"])
+        if isinstance(previous, dict) and previous.get("at"):
+            at = previous["at"]
+        elif entry["group"] in active_removed(ledger) and isinstance(old, dict):
+            at = old["at"]
+        else:
+            at = utc_now()
+        pending[identifier] = {
+            "group": entry["group"], "deployment": identifier,
+            "reason": entry["reason"], "at": at, "phase": "prepared",
+            **({"route": entry["route"]} if entry.get("route") else {}),
+        }
+    if not jsonstore.write_atomic(Path(home) / PENDING_REMOVALS_FILE, pending):
+        raise OSError("removal intent write unconfirmed")
+
+
+def registry_ids(response) -> set[str] | None:
+    """Deployment IDs from a ``/model/info`` answer, or ``None`` when unusable.
+
+    An error status, a missing or empty list and a row without a string ID are
+    all "cannot tell", never "nothing is registered": absence is only evidence
+    when the registry answered completely.
+    """
+    rows = response.get("data") if isinstance(response, dict) else None
+    if (not isinstance(rows, list) or not rows
+            or response.get("error_status") is not None):
+        return None
+    ids = set()
+    for row in rows:
+        info = row.get("model_info") if isinstance(row, dict) else None
+        identifier = info.get("id") if isinstance(info, dict) else None
+        if not isinstance(identifier, str) or not identifier:
+            return None
+        ids.add(identifier)
+    return ids
+
+
+def reconcile_pending_removals(
+    client, home: Path, *, readback: dict | None = None,
+) -> list[dict]:
+    """Confirm pending IDs against the registry before recording any withdrawal.
+
+    A present ID is not a removal; an absent ID is recorded before the intent is
+    cleared. A bad read or either failed save leaves intents for the next run.
+    """
+    try:
+        pending = load_pending_removals(home)
+    except OSError:
+        return [{"error": "removal_intent_unreadable"}]
+    if not pending:
+        return []
+    ledger_path = Path(home) / REMOVED_FILE
+    if ledger_path.exists():
+        ledger = jsonstore.read(ledger_path, None)
+        if not isinstance(ledger, dict):
+            return [{"error": "removal_ledger_unreadable", "affected": list(pending.values())}]
+    affected = list(pending.values())
+    try:
+        response = readback if readback is not None else client.get("/model/info")
+    except (OSError, RuntimeError, json.JSONDecodeError):
+        return [{"error": "removal_readback_unavailable", "affected": affected}]
+    present = registry_ids(response)
+    if present is None:
+        return [{"error": "removal_readback_unavailable", "affected": affected}]
+    confirmed = [item for item in affected if item["deployment"] not in present]
+    # If the cleanup write fails, retain live IDs so discovery can retry them;
+    # confirmed withdrawals are cleared once recorded on the next successful run.
+    remaining = {item["deployment"]: item for item in affected if item["deployment"] in present}
+    if confirmed:
+        try:
+            for item in confirmed:
+                record_removed(
+                    home, [item["group"]], item["reason"], at=item["at"],
+                    routes={item["group"]: [item["route"]]}
+                    if item.get("route") else None,
+                )
+        except OSError:
+            return [{"error": "removal_ledger_unconfirmed", "affected": confirmed}]
+    if not jsonstore.write_atomic(Path(home) / PENDING_REMOVALS_FILE, remaining):
+        return [{"error": "removal_intent_unconfirmed", "affected": affected}]
+    return []
 
 
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
     """Ledger names still inside the cooling window."""
     moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     alive = set()
     for name, entry in (ledger or {}).items():
-        stamp = entry.get("at") if isinstance(entry, dict) else None
-        try:
-            when = datetime.fromisoformat(str(stamp))
-        except (TypeError, ValueError):
+        if not isinstance(entry, dict):
             continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        if (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600:
+        if _within_removed_ttl(entry.get("at"), moment):
             alive.add(name)
     return alive
+
+
+# Removal ledger reasons. ``tool_probe_404`` records a deployment a pinned
+# probe confirmed withdrawn upstream; it is never used for the LiteLLM block
+# condition (a 400 LiteLLM emits when it has no healthy deployment for a
+# requested model), which is a router state, not a withdrawn model.
+REASON_TOOL_PROBE_404 = "tool_probe_404"
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
@@ -809,6 +1078,17 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
+            # A measured non-chat verdict is this deployment's own answer, not
+            # inherited catalogue claim: the probe named the route and the
+            # serving ID matched. Keep it over the catalogue's chat claim.
+            prev_info = previous.get("model_info") or {}
+            prev_endpoints = prev_info.get("supported_endpoints")
+            if (isinstance(prev_endpoints, list) and prev_endpoints
+                    and str(prev_info.get("mode") or "") == "audio_transcription"
+                    and prev_endpoints == ["/v1/audio/transcriptions"]):
+                info["mode"] = prev_info["mode"]
+                info["supported_endpoints"] = list(prev_endpoints)
+                params = reasoning_effort_allowed(params, info)
         route_key = (public_slug, str(params.get("model") or ""))
         if route_key in planned_names:
             continue
@@ -826,7 +1106,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     return planned
 
 
-def apply_plan(client, planned) -> list[dict]:
+def apply_plan(client, planned, *, home: Path | None = None) -> list[dict]:
     """Write created and updated deployments; report every attempted action."""
     results = []
     created: list[str] = []
@@ -848,13 +1128,182 @@ def apply_plan(client, planned) -> list[dict]:
         if status is not None:
             record["detail"] = f"error_{status}"
             # An update that answers 404 names a deployment the gateway no
-            # longer has. Nothing to delete, but re-planning it every tick is
-            # the loop this ledger exists to break.
+            # longer has. It is reported, never ledgered: a lost gateway row is
+            # no evidence against the upstream, so the next tick re-creates it.
             if status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(client, created))
+    if home is not None:
+        results.extend(_settle_update_404s(client, home, planned, results))
+    results.extend(probe_new_deployments(client, created, home=home))
     return results
+
+
+def _settle_update_404s(client, home: Path, planned, results: list[dict]) -> list[dict]:
+    """Record an update's 404 only when the registry confirms the ID is gone.
+
+    ``plan`` builds updates from rows it just read, so a 404 is usually a
+    replica that has not reloaded yet, not a withdrawn deployment: recording it
+    blindly would hide a live group for the whole window. A complete registry
+    read that no longer lists the ID is the evidence; a live ID is left alone.
+    """
+    flagged = {record["removed"] for record in results if record.get("removed")}
+    entries = [
+        {"group": body["model_name"], "deployment": body["model_info"]["id"],
+         "reason": "discovery_404"}
+        for action, body in planned
+        if action == "update" and body["model_name"] in flagged
+        and isinstance(body.get("model_info", {}).get("id"), str)
+    ]
+    if not entries:
+        return []
+    try:
+        readback = client.get("/model/info")
+    except (OSError, RuntimeError):
+        readback = None
+    present = registry_ids(readback)
+    if present is None:
+        return [{"error": "removal_readback_unavailable", "affected": entries}]
+    gone = [entry for entry in entries if entry["deployment"] not in present]
+    if not gone:
+        return []
+    try:
+        prepare_removals(home, gone)
+    except OSError:
+        return [{"error": "removal_ledger_unconfirmed", "affected": gone}]
+    return reconcile_pending_removals(client, home, readback=readback)
+
+
+def _deleted_readback(client, identifiers: set[str], verify_delays, sleep) -> set[str] | None:
+    """Which of ``identifiers`` the registry still lists after a delete.
+
+    ``/model/info`` is retried within a bound because sibling replicas reload
+    late. ``None`` means no readback was usable, so nothing is confirmed.
+    """
+    from .apply import VERIFY_DELAYS  # apply imports this module
+
+    if verify_delays is None:
+        verify_delays = (
+            VERIFY_DELAYS if isinstance(getattr(client, "base", None), str)
+            else (0.0, 0.0)
+        )
+    live = None
+    for delay in (*verify_delays, None):
+        try:
+            info = client.get("/model/info")
+        except Exception:
+            info = None
+        if (
+            isinstance(info, dict) and info.get("error_status") is None
+            and isinstance(info.get("data"), list)
+        ):
+            live = identifiers & {
+                str((row.get("model_info") or {}).get("id"))
+                for row in info["data"] if isinstance(row, dict)
+            }
+            if not live:
+                break
+        if delay:
+            sleep(delay)
+    return live
+
+
+def purge_removed(client, rows: list[dict], home: Path,
+                  apply: bool = False,
+                  now: datetime | None = None,
+                  verify_delays: tuple[float, ...] | None = None,
+                  sleep=time.sleep) -> dict:
+    """Remove ledgered models that are still registered in the pool.
+
+    A confirmed withdrawal (``tool_probe_404`` / ``discovery_404``) is written
+    to the removal ledger, but a row can still sit in ``/model/info``: the
+    delete failed, or another catalogue sync (credential, LM Studio, stealth)
+    registered the same route again, since only Experiential discovery reads
+    the ledger. Such a row keeps being routed to a route that cannot answer.
+
+    Only a row whose upstream route (``litellm_params.model``) is still inside
+    its own 24-hour withdrawal TTL is deleted: a ledger entry names a group,
+    and a sibling on another provider (or a route whose own TTL expired) is
+    healthy capacity. A legacy entry without routes is reported in
+    ``unverified`` and never deleted on a name alone. Routers are
+    configuration and are never touched. A failed delete is reported, not
+    raised, and an accepted delete counts as ``removed`` only once a bounded
+    ``/model/info`` readback no longer lists the row. Without ``apply`` the rows are listed in ``would_remove`` and
+    nothing is written. The ledger entry is kept so discovery does not
+    re-register the route inside the cooling window.
+    """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    ledger = load_removed(home)
+    alive = active_removed(ledger, now=moment)
+    report: dict = {"removed": [], "would_remove": [], "failed": [],
+                     "unverified": []}
+    accepted: list[dict] = []
+    for row in rows:
+        name = row.get("model_name")
+        if not name or name not in alive or limits.is_router(row):
+            continue
+        entry = ledger.get(name) or {}
+        has_route_info = bool(entry.get("route_at") or entry.get("routes"))
+        model_route = str((row.get("litellm_params") or {}).get("model") or "").strip()
+        route = route_identity(row)
+        identifier = (row.get("model_info") or {}).get("id")
+        record = {"model": name, "deployment": identifier, "route": route,
+                  "reason": entry.get("reason")}
+        if not has_route_info:
+            # A legacy entry names only the group. Deleting every row of the
+            # group could remove a healthy sibling on another provider, so the
+            # row is reported and left for a pinned probe to judge.
+            report["unverified"].append(record)
+            continue
+        routes = _active_entry_routes(entry, moment)
+        if route not in routes:
+            if route != model_route and model_route and model_route in routes:
+                # A legacy model-only ledger entry cannot disambiguate which
+                # endpoint or credential was withdrawn; leave it for a pinned
+                # probe instead of deleting a potentially healthy sibling.
+                report["unverified"].append(record)
+            # Otherwise a sibling on a route that was never confirmed withdrawn,
+            # or a route whose own 24-hour cooling window has already expired.
+            continue
+        if not identifier:
+            report["failed"].append({**record, "detail": "no_id"})
+            continue
+        if not apply:
+            report["would_remove"].append(record)
+            continue
+        try:
+            result = client.post("/model/delete", {"id": identifier})
+        except Exception as error:
+            report["failed"].append({
+                **record,
+                "detail": f"error_{type(error).__name__}",
+            })
+            continue
+        if not isinstance(result, dict):
+            report["failed"].append({**record, "detail": "invalid_response"})
+            continue
+        status = result.get("error_status")
+        if status not in (None, 404):
+            report["failed"].append({**record, "detail": f"error_{status}"})
+            continue
+        accepted.append(record)
+    if accepted:
+        live = _deleted_readback(
+            client, {str(record["deployment"]) for record in accepted},
+            verify_delays, sleep,
+        )
+        for record in accepted:
+            if live is None:
+                report["failed"].append({**record, "detail": "remove_readback_failed"})
+            elif str(record["deployment"]) in live:
+                report["failed"].append({**record, "detail": "remove_readback_stale"})
+            else:
+                report["removed"].append(record)
+    # The ledger entry is kept: it is what stops discovery re-registering the
+    # route inside the cooling window.
+    return report
 
 
 def remove_deployment(client, row: dict, reason: str) -> dict:
@@ -862,19 +1311,32 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
 
     Returns the action record. A delete that fails is reported, not raised: the
     next run can try again, and one dead row must not abort the rest of the
-    registration.
+    registration. A ``reason`` of ``tool_probe_404`` is recorded in the removal
+    ledger by the caller, so discovery never re-registers a withdrawn route.
     """
     identifier = (row.get("model_info") or {}).get("id")
     name = row.get("model_name")
     if not identifier:
-        return {"model": name, "action": "removed", "detail": "no_id"}
-    result = client.post("/model/delete", {"id": identifier})
-    status = result.get("error_status") if isinstance(result, dict) else None
+        return {"model": name, "action": "remove_failed", "detail": "no_id"}
+    try:
+        result = client.post("/model/delete", {"id": identifier})
+    except (OSError, ValueError, TypeError) as error:
+        return {
+            "model": name,
+            "action": "remove_failed",
+            "detail": f"error_{type(error).__name__}",
+        }
+    if not isinstance(result, dict):
+        return {"model": name, "action": "remove_failed", "detail": "invalid_response"}
+    status = result.get("error_status")
     record = {
         "model": name,
         "action": "removed" if status in (None, 404) else "remove_failed",
         "reason": reason,
     }
+    route = route_identity(row)
+    if route:
+        record["route"] = route
     if status not in (None, 404):
         record["detail"] = f"error_{status}"
     return record
@@ -903,6 +1365,18 @@ def _capability_rows(client, names, limit: int | None) -> dict:
     return by_name
 
 
+def _well_formed(row) -> bool:
+    """Whether a registry row's parameter fields are objects, as the probes need.
+
+    A row whose ``litellm_params`` or ``model_info`` is truthy but not a dict
+    cannot be read; it is skipped so it never aborts the probe for later rows.
+    """
+    return isinstance(row, dict) and all(
+        isinstance(row.get(field) or {}, dict)
+        for field in ("litellm_params", "model_info")
+    )
+
+
 def _chat_identifier(row: dict) -> str | None:
     """The deployment id to patch, when this row is a chat model worth probing.
 
@@ -910,7 +1384,7 @@ def _chat_identifier(row: dict) -> str | None:
     probe cannot prove a generator without producing one, so they are skipped.
     """
     model_info = row.get("model_info") or {}
-    if model_info.get("mode") != "chat":
+    if model_info.get("mode") != "chat" or not capabilities.chat_admitted(model_info):
         return None
     return model_info.get("id")
 
@@ -925,6 +1399,13 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the row.
+    A follow-up that failed or came back empty is not a completed round trip,
+    so the first call is the evidence there too, unless ``final_served`` names a
+    sibling deployment: a follow-up answered elsewhere is rejected, not
+    attributed, even when the first call named the row. A completed round trip
+    is evidence only when its answer names the row.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -935,21 +1416,27 @@ def _attributed(record: dict, identifier: str) -> bool:
     if not served or str(served) != str(identifier):
         return False
     final = record.get("final_served")
-    if final and str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    if "roundtrip" not in record:
+        return True
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         effort_probe,
+        probe_chat_refusal,
         probe_tool_roundtrip,
-        probe_with_usage,
         supported_endpoints,
     )
 
-    ok, reason, _ = probe_with_usage(client, name)
+    ok, reason, route, served_id = probe_chat_refusal(client, name)
+    if not ok and reason == "not_chat":
+        # A transcription or media route refused chat: not a failure, and not a
+        # deletion. The named route is stored only when attributed to this row.
+        return {"non_chat": route, "reason": reason, "served": served_id}
     if not ok:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
@@ -971,6 +1458,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.
@@ -1011,7 +1502,45 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     return record
 
 
-def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+def _store_non_chat(client, name: str, identifier: str, route: str | None) -> dict:
+    """Record the route a refusing deployment names; without one, write nothing."""
+    record = {"model": name, "action": "non_chat", "reason": "not_chat"}
+    if not route:
+        record["detail"] = "no_route_named"
+        return record
+    mode = capabilities.mode_for_endpoint(route)
+    model_info = {"id": identifier, "supported_endpoints": [route]}
+    if mode:
+        model_info["mode"] = mode
+    written = client.patch(
+        f"/model/{urllib.parse.quote(identifier, safe='')}/update",
+        {"model_info": model_info},
+    )
+    status = written.get("error_status") if isinstance(written, dict) else None
+    record["endpoints"] = [route]
+    if status is not None:
+        record["detail"] = f"error_{status}"
+    return record
+
+
+def _never_probe(row: dict) -> bool:
+    """Whether a row must never be capability-probed.
+
+    Structural routers are not callable deployments. A known router label
+    is also never probed even without its configuration in this row: the
+    gateway answers its name as a strategy-router marker, and probing it
+    only manufactures a 400. (Limits still judge such a row structurally;
+    this is a probe-safety rule, not an identity claim.)
+    """
+    if limits.is_router(row):
+        return True
+    from .tiers import ROUTERS
+
+    return row.get("model_name") in ROUTERS
+
+
+def probe_new_deployments(client, names, limit: int | None = None, *,
+                          home: Path | None = None) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
     Discovery registers what the catalogue claims. The claims are often true of
@@ -1027,12 +1556,78 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
+        if not _well_formed(row) or _never_probe(row):
+            # A complexity router marker (auto_router/...) is not a callable
+            # deployment, so probing it POSTs /v1/embeddings to a name
+            # LiteLLM answers 400 for. Never probe one.
+            continue
         identifier = _chat_identifier(row)
         if not identifier:
             continue
         measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
-            results.append(remove_deployment(client, row, "discovery_404"))
+            entry = {"group": name, "deployment": str(identifier),
+                     "reason": "discovery_404"}
+            try:
+                if home is None:
+                    raise OSError("removal journal home is required")
+                prepare_removals(home, [entry])
+            except OSError:
+                results.append({"model": name, "action": "remove_failed",
+                                "detail": "removal_intent_unconfirmed",
+                                "affected": [{"group": name, "deployment": str(identifier)}]})
+                continue
+            removed = remove_deployment(client, row, "discovery_404")
+            if removed.get("action") == "removed":
+                try:
+                    readback = client.get("/model/info")
+                except (OSError, RuntimeError, json.JSONDecodeError):
+                    # Malformed JSON is an unavailable readback, not a
+                    # reason to abort the run: the pending removal intent
+                    # stays for reconciliation.
+                    readback = None
+                present = registry_ids(readback)
+                if present is None:
+                    # An unreadable registry leaves the intent for reconciliation.
+                    removed["detail"] = "remove_readback_unavailable"
+                    removed["affected"] = [{"group": name, "deployment": str(identifier)}]
+                elif str(identifier) in present:
+                    # A listed deployment is not a withdrawal, even if the
+                    # intent cleanup fails. Clear only this deployment's intent.
+                    removed["action"] = "remove_failed"
+                    try:
+                        pending = load_pending_removals(home)
+                        pending.pop(str(identifier), None)
+                        if not jsonstore.write_atomic(
+                            Path(home) / PENDING_REMOVALS_FILE, pending,
+                        ):
+                            raise OSError("removal intent clear unconfirmed")
+                    except OSError:
+                        removed["detail"] = "removal_intent_unconfirmed"
+                        removed["affected"] = [{
+                            "group": name, "deployment": str(identifier),
+                        }]
+                    else:
+                        removed = {"model": name, "action": "remove_failed",
+                                   "detail": "remove_readback_present"}
+                else:
+                    results.extend(reconcile_pending_removals(
+                        client, home, readback=readback,
+                    ))
+            results.append(removed)
+            continue
+        if "non_chat" in measured:
+            # A fallback can answer even for a one-row group, so only a matching
+            # serving ID proves this deployment refused.
+            if not _attributed(measured, identifier):
+                results.append({
+                    "model": name,
+                    "action": "non_chat",
+                    "reason": "not_chat",
+                    "detail": "unattributed",
+                })
+                continue
+            results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))
             continue
         if "levels" not in measured:
             # A rate limit or an outage: the next run asks again.
@@ -1047,7 +1642,8 @@ PROBE_ROTATION_SECONDS = 1800
 
 
 def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
+                               rotation: int | None = None, *,
+                               home: Path | None = None) -> list[dict]:
     """Probe registered chat models that still have no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
@@ -1064,8 +1660,14 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     """
     pending = []
     for row in rows:
+        if not _well_formed(row) or _never_probe(row):
+            # A complexity router marker is not a callable deployment; probing
+            # it POSTs /v1/embeddings to a name LiteLLM answers 400 for.
+            continue
         model_info = row.get("model_info") or {}
         if model_info.get("mode") != "chat" or model_info.get("blocked"):
+            continue
+        if not capabilities.chat_admitted(model_info):
             continue
         if not capabilities.missing(model_info):
             continue
@@ -1078,7 +1680,9 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
         rotation = int(time.time() // PROBE_ROTATION_SECONDS)
     start = (rotation * limit) % len(pending)
     window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+    if home is None:
+        return probe_new_deployments(client, window, limit=limit)
+    return probe_new_deployments(client, window, limit=limit, home=home)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -1162,7 +1766,6 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices, banned=banned)
     except RuntimeError as error:
         category = str(error)
         if category in {"credential_unavailable", "credentials_unavailable",
@@ -1175,7 +1778,29 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
 
+    try:
+        pending_names = {entry["group"] for entry in load_pending_removals(Path(home)).values()}
+        removed_names = active_removed(load_removed(Path(home))) | pending_names
+        planned = plan(batch_ids, public, rows, prices, removed=removed_names,
+                       banned=banned)
+    except (OSError, ValueError) as error:
+        return {"source": "experientiallabs", "error": "catalogue_plan_failed",
+                "detail": str(error)}
     changes = [(action, body) for action, body in planned if action != "unchanged"]
+    if apply:
+        pending_removal_errors = reconcile_pending_removals(client, Path(home))
+        if pending_removal_errors:
+            return {"source": "experientiallabs", "error": "removal_reconciliation_failed",
+                    "removal_errors": pending_removal_errors}
+        try:
+            pending_names = {entry["group"] for entry in load_pending_removals(Path(home)).values()}
+            removed_names = active_removed(load_removed(Path(home))) | pending_names
+            planned = plan(batch_ids, public, rows, prices, removed=removed_names,
+                           banned=banned)
+        except (OSError, ValueError) as error:
+            return {"source": "experientiallabs", "error": "catalogue_plan_failed",
+                    "detail": str(error)}
+        changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
         "source": "experientiallabs",
         "batch": len(batch_ids),
@@ -1185,7 +1810,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         "unchanged": sum(action == "unchanged" for action, _ in planned),
     }
     if apply:
-        summary["actions"] = apply_plan(client, changes)
+        summary["actions"] = apply_plan(client, changes, home=Path(home))
     else:
         summary["actions"] = [
             {"model": body["model_name"], "action": action}
@@ -1222,13 +1847,27 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    try:
+        removed |= {
+            entry["group"] for entry in load_pending_removals(Path(home)).values()
+        }
+    except OSError:
+        return {"source": "experientiallabs", "error": "removal_journal_unreadable"}
+    if apply:
+        pending_removal_errors = reconcile_pending_removals(client, Path(home))
+        if pending_removal_errors:
+            return {"source": "experientiallabs", "error": "removal_reconciliation_failed",
+                    "removal_errors": pending_removal_errors}
     ambiguous: list[str] = []
     try:
+        pending_entries = load_pending_removals(Path(home))
+        removed = active_removed(load_removed(Path(home)))
+        removed |= {entry["group"] for entry in pending_entries.values()}
         planned = plan(
             set(auth_ids) | batch_ids, public, rows, prices, retired, removed,
             banned, strict=False, ambiguous=ambiguous,
         )
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         detail = str(error)
         if detail == "registry ceiling would be exceeded":
             return {
@@ -1254,16 +1893,35 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "removed_recently": sorted(removed),
     }
     if apply:
-        actions = apply_plan(client, changes)
+        actions = apply_plan(client, changes, home=Path(home))
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
+               for action in actions):
+            summary["error"] = "removal_reconciliation_failed"
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
-        actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
+        missing_actions = probe_missing_capabilities(client, rows, home=Path(home))
+        actions.extend(missing_actions)
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
+               for action in missing_actions):
+            summary["error"] = "removal_reconciliation_failed"
+        # Only a deletion after the upstream answered 404 is a withdrawal. An
+        # update 404 (``removed`` key) means the gateway lost the row, not that
+        # the upstream stopped serving it, so it stays out of the ledger: the
+        # next tick re-creates the row and its probe judges the upstream.
+        gone_items = [
+            item for item in actions
+            if item.get("action") == "removed" and item.get("model")
+        ]
+        gone = sorted({item["model"] for item in gone_items})
         if gone:
-            record_removed(Path(home), gone, "discovery_404")
+            routes: dict[str, list[str]] = {}
+            for item in gone_items:
+                if item.get("route"):
+                    routes.setdefault(item["model"], []).append(item["route"])
+            try:
+                record_removed(Path(home), gone, "discovery_404", routes=routes)
+            except OSError:
+                summary["error"] = "removal_ledger_unconfirmed"
         summary["removed"] = gone
         summary["actions"] = actions
     else:

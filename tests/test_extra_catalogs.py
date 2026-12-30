@@ -12,6 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    from hypothesis import given, settings, strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:
+    _HAS_HYPOTHESIS = False
+
 from auto_router_pool import extra_catalogs as extra
 
 PRICE = {
@@ -308,11 +314,10 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
         self.assertIsNone(extra.choose_cliproxy_upstream(["other"]))
 
     def test_a_tail_banned_upstream_yields_to_the_advertised_alternative(self):
-        # The planner refuses an upstream banned by its public tail (or the
-        # tail with a routing suffix stripped), not only by exact id. The
-        # chooser must apply the same matcher, or it hands the planner a
-        # banned upstream and the route plans nothing despite an advertised
-        # unbanned alternative.
+        # The planner refuses an upstream banned by its public tail, not
+        # only by exact id. The chooser must apply the same matcher, or it
+        # hands the planner a banned upstream and the route plans nothing
+        # despite an advertised unbanned alternative.
         upstreams = ["vendor/public-model", "vendor/other-model"]
         for banned in ({"vendor/public-model"}, {"public-model"}):
             with self.subTest(banned=banned):
@@ -320,9 +325,16 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
                     extra.choose_cliproxy_upstream(upstreams, upstreams, banned=banned),
                     "vendor/other-model",
                 )
+        # A routing suffix is not an identity: banning the stripped form
+        # does not ban the suffixed upstream, banning its tail does.
         suffixed = ["vendor/model-openrouter", "vendor/other-model"]
         self.assertEqual(
             extra.choose_cliproxy_upstream(suffixed, suffixed, banned={"model"}),
+            "vendor/model-openrouter",
+        )
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(
+                suffixed, suffixed, banned={"model-openrouter"}),
             "vendor/other-model",
         )
         # A neighbour whose tail merely extends the banned name is not banned.
@@ -750,6 +762,228 @@ class CursorCloudTest(unittest.TestCase):
             self.assertTrue((home / "cursor-cloud-model-catalog.json").exists())
 
 
+class SyncCursorCloudValidationTest(unittest.TestCase):
+    """Malformed Cursor cloud catalogues are bounded error records, never raises."""
+
+    def _snapshot(self, client, home=None):
+        if home is not None:
+            return extra.sync_cursor_cloud(client, home)
+        with tempfile.TemporaryDirectory() as tmp:
+            return extra.sync_cursor_cloud(client, Path(tmp))
+
+    def test_payload_not_a_dict_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return ["items", "here"]
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_missing_items_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"other": 1}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_items_is_none_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": None}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_items_is_a_string_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": "cloud-a"}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_non_dict_member_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}, "not-a-dict", 7]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog_entries"})
+
+    def test_member_without_id_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"name": "cloud-a"}]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog_entries"})
+
+    def test_duplicate_ids_never_raise(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "a"}, {"id": "a"}, {"id": "b"}]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "duplicate_cursor_cloud_model_ids"})
+
+    def test_http_error_status_still_reported(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"error_status": 404}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "http_404"})
+
+    def test_valid_payload_still_snapshot(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}, {"id": "cloud-b"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text(
+                json.dumps({"items": [{"id": "old"}]})
+            )
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["models"], 2)
+        self.assertEqual(result["added"], ["cloud-a", "cloud-b"])
+        self.assertEqual(result["removed"], ["old"])
+
+    def test_corrupt_previous_snapshot_is_an_empty_snapshot(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text("{not json")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+    def test_a_non_utf8_previous_snapshot_is_an_empty_snapshot(self):
+        # Undecodable bytes are corrupt content, like malformed JSON: the
+        # function reports instead of raising UnicodeDecodeError.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_bytes(b"\xff\xfe\x00garbage")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+    def test_a_non_ascii_snapshot_survives_a_non_utf8_default_encoding(self):
+        # The snapshot is decoded as UTF-8, so it must also be written as
+        # UTF-8 whatever the locale says; otherwise a valid baseline reads as
+        # corrupt and every id is reported as added again.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "modèle-é"}]}
+        real_fdopen = os.fdopen
+
+        def latin1_default(fd, mode="r", *args, encoding=None, **kwargs):
+            if "b" not in mode and encoding is None:
+                encoding = "latin-1"
+            return real_fdopen(fd, mode, *args, encoding=encoding, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(extra.os, "fdopen", latin1_default):
+            home = Path(tmp)
+            first = extra.sync_cursor_cloud(Client(), home)
+            second = extra.sync_cursor_cloud(Client(), home)
+            raw = (home / "cursor-cloud-model-catalog.json").read_bytes()
+        self.assertEqual(first["added"], ["modèle-é"])
+        self.assertEqual(second["added"], [])
+        self.assertEqual(second["removed"], [])
+        self.assertIn("modèle-é".encode("utf-8"), raw)
+
+    def test_unreadable_previous_snapshot_fails_closed_and_is_kept(self):
+        # A transient read failure is not an empty baseline: reporting every id
+        # as added and overwriting the file would erase the change history.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = home / "cursor-cloud-model-catalog.json"
+            baseline = json.dumps({"items": [{"id": "old"}]})
+            path.write_text(baseline)
+            original = Path.read_bytes
+
+            def unreadable(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError(13, "Permission denied")
+                return original(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_bytes", unreadable):
+                result = extra.sync_cursor_cloud(Client(), home)
+            self.assertEqual(result, {"error": "cursor_cloud_snapshot_unreadable"})
+            self.assertEqual(path.read_text(), baseline)
+
+    def test_previous_items_not_a_list_is_ignored(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        for value in (5, True, "x", {"id": "old"}):
+            with self.subTest(items=value), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / "cursor-cloud-model-catalog.json").write_text(
+                    json.dumps({"items": value})
+                )
+                result = extra.sync_cursor_cloud(Client(), home)
+                self.assertEqual(result["added"], ["cloud-a"])
+                self.assertEqual(result["removed"], [])
+
+    def test_error_status_is_a_fixed_token_not_upstream_text(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"error_status": "Service Unavailable <script>"}
+        self.assertEqual(self._snapshot(Client()), {"error": "http_error"})
+
+    def test_previous_catalog_not_a_dict_is_ignored(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text(json.dumps(["corrupt"]))
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+
+if _HAS_HYPOTHESIS:
+    class SyncCursorCloudPropertyTest(unittest.TestCase):
+        @settings(deadline=None)
+        @given(payload=st.one_of(
+            st.none(),
+            st.text(),
+            st.integers(),
+            st.lists(st.integers()),
+            st.dictionaries(st.text(), st.integers()),
+            st.dictionaries(st.just("items"), st.none()),
+            st.dictionaries(st.just("items"), st.text()),
+            st.dictionaries(st.just("items"), st.lists(st.one_of(
+                st.dictionaries(st.just("id"), st.text(min_size=1)),
+                st.text(), st.integers(), st.none(),
+            ))),
+            st.dictionaries(st.just("items"), st.lists(
+                st.dictionaries(st.just("id"), st.text(min_size=1)),
+                min_size=1, max_size=4,
+            ).filter(lambda items: len({i.get("id") for i in items if isinstance(i, dict)}) == len(items))),
+            st.dictionaries(st.just("error_status"), st.integers()),
+        ))
+        def test_every_payload_shape_returns_a_record_never_raises(self, payload):
+            class Client:
+                def get(self, path, timeout=None):
+                    return payload
+            with tempfile.TemporaryDirectory() as tmp:
+                result = extra.sync_cursor_cloud(Client(), Path(tmp))
+            self.assertIsInstance(result, dict)
+            # Either a bounded sanitized error record, or a successful snapshot record.
+            self.assertTrue(
+                "error" in result or "models" in result,
+                f"unexpected sync result: {result!r}",
+            )
+else:
+    @unittest.skip("hypothesis not installed")
+    class SyncCursorCloudPropertyTest(unittest.TestCase):
+        def test_every_payload_shape_returns_a_record_never_raises(self):
+            pass
+
 
 class LMStudioTest(unittest.TestCase):
     MODELS = [
@@ -930,6 +1164,15 @@ class LMStudioTest(unittest.TestCase):
         self.assertNotIn("cliproxy_route", result)
         self.assertEqual(result["lmstudio"], {"error": "RuntimeError: LM Studio catalog discovery timed out"})
 
+    def test_a_programming_error_in_one_syncer_is_not_swallowed(self):
+        # A provider outage is reported per syncer; a failed assertion is a bug
+        # in this code and must surface instead of becoming an error entry.
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "sync_cursor_cloud", side_effect=AssertionError("invariant"),
+        ):
+            with self.assertRaises(AssertionError):
+                extra.sync_all(FakeClient(), Path(home), [])
+
     def test_transformed_names_avoid_registry_and_plan_collisions(self):
         models = [
             {"id": identifier, "type": "llm"}
@@ -943,6 +1186,23 @@ class LMStudioTest(unittest.TestCase):
         self.assertTrue(all("/" not in name for name in names))
         self.assertFalse(any(name.endswith(("-2", "-3")) for name in names))
 
+    def test_generated_lmstudio_names_never_gain_a_counter(self):
+        # Property over many colliding upstream paths and pre-occupied names.
+        # A trailing digit is allowed only when the upstream id itself ends in
+        # that digit; the planner never invents -2/_1/#2.
+        import re
+
+        for count in range(2, 8):
+            models = [
+                {"id": "a" * offset + "/" + "b-c" * (count - offset) + "/m", "type": "llm"}
+                for offset in range(1, count)
+            ]
+            occupied = [{"model_name": "m", "litellm_params": {}, "model_info": {}}]
+            planned = extra.plan_lmstudio(models, occupied, "http://example.test/v1")
+            names = [body["model_name"] for action, body in planned if action == "create"]
+            self.assertEqual(len(names), len(set(names)))
+            self.assertFalse(any(re.search(r"(?:-|_|#)[0-9]+$", name) for name in names), names)
+
     def test_owned_name_survives_catalog_changes_and_duplicates_fail_closed(self):
         api_base = "http://example.test/v1"
         models = [{"id": f"{org}/shared", "type": "llm"} for org in ("a", "b")]
@@ -954,6 +1214,54 @@ class LMStudioTest(unittest.TestCase):
         duplicate = {**first, "model_name": "a-shared"}
         with self.assertRaisesRegex(ValueError, "ambiguous LM Studio route"):
             extra.plan_lmstudio(models, [first, duplicate], api_base)
+
+    def test_planned_name_collision_reaches_the_report_without_applying(self):
+        # Collision on every plausible public name: "x-y", then the escaped
+        # upstream id, which is also occupied.
+        occupied = [
+            {"model_name": "y", "litellm_params": {"model": "lm_studio/other",
+                 "litellm_credential_name": "local"}, "model_info": {"id": "d1"}},
+            {"model_name": "x-y", "litellm_params": {}, "model_info": {"id": "d2", "lmstudio_sync": "lmstudio-sync-v1"}},
+            {"model_name": "lmstudio-x_2f_y", "litellm_params": {}, "model_info": {"id": "d3"}},
+        ]
+        planned = extra.plan_lmstudio([{"id": "x/y", "type": "llm"}], occupied, "http://example.test/v1", credential="local")
+        errors = [body for action, body in planned if action == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["model_name"], "y")
+        self.assertEqual(errors[0]["detail"], "lmstudio public identity collision for x/y")
+
+        # The preview report must surface the refused model without applying.
+        class Refusing(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path))
+                if path == "/model/create":
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        catalog = [{"id": "x/y", "type": "llm"}]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", catalog)
+        ):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), occupied, None, False, "local",
+            )
+        self.assertEqual(len(report["failed"]), 1)
+        self.assertEqual(report["failed"][0]["action"], "create")
+        self.assertEqual(report["failed"][0]["model"], "y")
+        self.assertEqual(report["failed"][0]["detail"], "lmstudio public identity collision for x/y")
+        self.assertEqual([], report["deleted"])
+
+        # Applying records it once, and runtime failures are not duplicated.
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", catalog)
+        ):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), occupied, None, True, "local",
+            )
+        self.assertEqual(len(report["failed"]), 1)
+        self.assertEqual(report["failed"][0]["action"], "create")
+        self.assertEqual(report["failed"][0]["model"], "y")
+        self.assertEqual(report["failed"][0]["detail"], "lmstudio public identity collision for x/y")
 
     def test_model_type_takes_precedence_and_unknown_models_are_skipped(self):
         models = [
@@ -1188,6 +1496,35 @@ class OpenRouterStealthTest(unittest.TestCase):
             "model_info": {"id": identifier, "openrouter_stealth_id": mid, **info},
         }
 
+    def test_stealth_metadata_update_reports_the_registered_name(self):
+        existing = self.owned("stealth/tinsel-alpha", "dep-1")
+        existing["model_name"] = "tinsel-alpha-openrouter"
+        [(action, body)] = extra.plan_openrouter_stealth(
+            self.PAYLOAD, [existing], today="2026-12-08",
+        )
+        self.assertEqual(action, "update")
+        self.assertEqual(body["model_name"], existing["model_name"])
+        self.assertEqual(body["model_info"]["id"], "dep-1")
+
+    def test_stealth_collision_uses_upstream_identity_not_a_counter(self):
+        import re
+
+        payload = {"data": [
+            {"id": f"stealth/test-{index}-alpha", "context_length": 131072}
+            for index in range(2, 8)
+        ]}
+        existing = [
+            {"model_name": f"test-{index}-alpha", "litellm_params": {
+                "model": "openai/manual"}, "model_info": {"id": f"manual-{index}"}}
+            for index in range(2, 8)
+        ]
+        planned = extra.plan_openrouter_stealth(payload, existing, today="2026-12-08")
+        names = [body["model_name"] for action, body in planned if action == "create"]
+        self.assertEqual(len(names), 6)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(any(re.search(r"(?:-|_|#)[0-9]+$", name) for name in names), names)
+        self.assertTrue(all(name.startswith("stealth-") for name in names))
+
     def test_the_card_adds_refreshes_and_removes(self):
         rows = [
             self.owned("stealth/gone-alpha", "dep-gone"),
@@ -1231,6 +1568,42 @@ class OpenRouterStealthTest(unittest.TestCase):
         actions = extra.plan_openrouter_stealth(
             self.PAYLOAD, rows, today="2026-12-08")
         self.assertFalse(any(action == "remove" for action, _ in actions))
+
+    def test_plan_collision_reaches_the_preview_report_with_its_cause(self):
+        # "model" is an existing operator group, and the escaped identity is
+        # occupied too, so the plan refuses the model outright.
+        payload = {"data": [{"id": "stealth/model", "context_length": 131072}]}
+        rows = [
+            {"model_name": "model", "litellm_params": {"model": "openai/manual"},
+             "model_info": {"id": "d1"}},
+            {"model_name": "stealth-stealth_2f_model",
+             "litellm_params": {"model": "openai/other"}, "model_info": {"id": "d2"}},
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                FakeClient(), Path(home), rows, apply=False,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
+        self.assertIn("identity", report["errors"][0]["error"])
+        self.assertIn("preview", report)
+
+    def test_apply_records_a_plan_collision_exactly_once(self):
+        payload = {"data": [{"id": "stealth/model", "context_length": 131072}]}
+        rows = [
+            {"model_name": "model", "litellm_params": {"model": "openai/manual"},
+             "model_info": {"id": "d1"}},
+            {"model_name": "stealth-stealth_2f_model",
+             "litellm_params": {"model": "openai/other"}, "model_info": {"id": "d2"}},
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                FakeClient(), Path(home), rows, apply=True,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
 
     def test_apply_adds_and_removes_through_the_gateway(self):
         rows = [self.owned("stealth/gone-alpha", "dep-gone")]
@@ -1770,7 +2143,8 @@ class UnusedCredentialsTest(unittest.TestCase):
 
 class DedicatedBanTest(unittest.TestCase):
     def test_sync_all_excludes_banned_names_in_real_provider_plans(self):
-        banned = {"grok-4.6", "claude-blocked", "org-a-shared", "tinsel-alpha-2"}
+        banned = {"grok-4.6", "claude-blocked", "org-a-shared",
+                  "stealth-stealth_2f_tinsel_2d_alpha"}
         rows = [{"model_name": "tinsel-alpha", "model_info": {}, "litellm_params": {}}]
         models = [{"id": f"org-{org}/shared", "type": "llm"} for org in ("a", "b")]
 
@@ -1858,6 +2232,188 @@ class StealthRefreshTest(unittest.TestCase):
         self.assertEqual(seen["rows"], live)
 
 
+class IdentityCollisionIsolationTest(unittest.TestCase):
+    def test_one_ambiguous_stealth_model_does_not_abort_the_catalogue(self):
+        # 'model' and 'stealth-stealth_2f_model' are already occupied, so
+        # stealth/model cannot get a public name; the other stealth model and
+        # the withdrawal are still planned.
+        payload = {"data": [
+            {"id": "stealth/model", "context_length": 4096},
+            {"id": "stealth/other", "context_length": 4096},
+        ]}
+        existing = [
+            {"model_name": "model", "litellm_params": {}, "model_info": {"id": "m1"}},
+            {"model_name": "stealth-stealth_2f_model", "litellm_params": {},
+             "model_info": {"id": "m2"}}] + [
+            {"model_name": "gone", "litellm_params": {},
+             "model_info": {"id": "m3", "openrouter_stealth_id": "stealth/gone"}},
+        ]
+        actions = extra.plan_openrouter_stealth(payload, existing, today="2026-12-08")
+        kinds = [action for action, _ in actions]
+        self.assertIn("error", kinds)
+        self.assertIn("create", kinds)
+        self.assertIn("remove", kinds)
+        refused = [body for action, body in actions if action == "error"][0]
+        assert refused is not None
+        self.assertEqual(refused["model_name"], "model")
+        created = [body for action, body in actions if action == "create"][0]
+        assert created is not None
+        self.assertEqual(created["model_name"], "other")
+
+    def test_the_stealth_sync_reports_the_refusal_and_keeps_applying(self):
+        payload = {"data": [
+            {"id": "stealth/model", "context_length": 4096},
+            {"id": "stealth/other", "context_length": 4096},
+        ]}
+        existing = [
+            {"model_name": "model", "litellm_params": {}, "model_info": {"id": "m1"}},
+            {"model_name": "stealth-stealth_2f_model", "litellm_params": {},
+             "model_info": {"id": "m2"}},
+        ]
+        client = extra_catalogs_client()
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                client, Path(home), existing, apply=True,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
+        self.assertEqual(report["created"], 1)
+        posts = [call for call in client.calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][2]["model_name"], "other")
+
+
+def extra_catalogs_client():
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, path, body):
+            self.calls.append(("POST", path, body))
+            return {"id": "new-dep"}
+
+        def patch(self, path, body):
+            self.calls.append(("PATCH", path, body))
+            return {}
+
+    return Client()
+
+
+class LmstudioCollisionIsolationTest(unittest.TestCase):
+    def test_one_unnameable_lmstudio_model_does_not_abort_the_endpoint_plan(self):
+        # 'lmstudio-a-2f-b' and 'b' are occupied, so a/b cannot be named; 'c'
+        # is still planned and the sync reports the refusal instead of raising.
+        models = [{"id": "a/b", "type": "llm"}, {"id": "c", "type": "llm"}]
+        existing = [
+            {"model_name": "b", "litellm_params": {}, "model_info": {
+                "lmstudio_sync": extra.LMSTUDIO_OWNER, "lmstudio_model_id": "zzz"}},
+            {"model_name": "a-b", "litellm_params": {}, "model_info": {}},
+            {"model_name": "lmstudio-a_2f_b", "litellm_params": {},
+             "model_info": {}},
+        ]
+        planned = extra.plan_lmstudio(models, existing, "http://example.test/v1")
+        kinds = [action for action, _ in planned]
+        self.assertIn("error", kinds)
+        self.assertIn("create", kinds)
+        created = [body for action, body in planned if action == "create"][0]
+        assert created is not None
+        self.assertEqual(created["model_name"], "c")
+
+
+class LmstudioNamingPreservesSuffixSeparatorsTest(unittest.TestCase):
+    def test_suffix_shaped_manual_name_gets_double_underscore_not_a_stripped_tail(self):
+        # A manual 'nim' group already occupies the bare tail, so the LM Studio
+        # id 'nim' must be qualified with '__' (lmstudio__nim), never registered
+        # under a name that strip_routing_suffix would collapse later.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other-thing",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        names = [body["model_name"] for _, body in planned]
+        self.assertEqual(names, ["lmstudio__nim"])
+
+    def test_slash_id_colliding_with_manual_name_uses_hex_escaped_identity(self):
+        # A slashed upstream id whose hyphenated form collapses to a suffix
+        # gets the '__'-qualified name instead.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "foo/nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        names = [body["model_name"] for _, body in planned]
+        self.assertEqual(names, ["foo__nim"])
+
+    def test_collision_name_survives_tier_serialization(self):
+        from auto_router_pool import tiers
+
+        for upstream in ("org/foo-nim", "foo-nim", "org/foo-BEDROCK-azure"):
+            with self.subTest(upstream=upstream):
+                existing = [{
+                    "model_name": "foo",
+                    "litellm_params": {"model": "lm_studio/other",
+                                       "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+                    "model_info": {"id": "m1", "mode": "chat"},
+                }]
+                [(action, body)] = extra.plan_lmstudio(
+                    [{"id": upstream, "type": "llm"}], existing, "http://example.test/v1",
+                )
+                self.assertEqual(action, "create")
+                public = body["model_name"]
+                self.assertNotEqual(public, "foo")
+                published, _ = tiers.build({"SIMPLE": [(public, None)]})
+                self.assertEqual(published["SIMPLE"], [public])
+                self.assertEqual(body["litellm_params"]["model"], "lm_studio/" + upstream)
+
+    def test_an_occupied_provider_qualifier_does_not_fall_back_to_a_routing_suffix(self):
+        existing = [
+            {"model_name": name, "model_info": {"id": name},
+             "litellm_params": {"model": "lm_studio/other",
+                                "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL}}
+            for name in ("nim", "lmstudio__nim")
+        ]
+        [(action, body)] = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        self.assertEqual(action, "error")
+        self.assertIn("identity collision", body["detail"])
+
+    def test_owned_lmstudio_name_is_preserved_on_replan(self):
+        # The name the sweep already owns ('lmstudio__nim') must be kept; a
+        # later re-plan of an owned row must not restrip it and drift every
+        # sync away from the registered name.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other-thing",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        created = [body for action, body in planned if action == "create"][0]
+        owned = [{
+            "model_name": created["model_name"],
+            "litellm_params": dict(created["litellm_params"]),
+            "model_info": {**created["model_info"], "id": "lm-dep-9",
+                           "max_input_tokens": 999},
+        }]
+        replan = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], owned, "http://example.test/v1",
+        )
+        self.assertEqual([(a, body["model_name"]) for a, body in replan],
+                         [("unchanged", "lmstudio__nim")])
+
+
 class BannedProviderRegistrationTest(unittest.TestCase):
     def test_separate_provider_registration_applies_banned_models(self):
         planned = extra.plan_credential_models(
@@ -1912,6 +2468,126 @@ class BannedProviderRegistrationTest(unittest.TestCase):
             banned={"operator-public-name"},
         )
         self.assertEqual(replan, [])
+
+
+
+
+class OperatorGroupCredentialSyncTest(unittest.TestCase):
+    """Discovery must not invent a second name on an operator credential."""
+
+    def _existing(self):
+        manual = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone2",
+            },
+            "model_info": {"id": "dep-manual", "mode": "chat", "is_free": True},
+        }
+        sibling = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone1",
+                "order": 2,
+            },
+            "model_info": {
+                "id": "dep-sibling", "mode": "chat", "is_free": True,
+                "credential_auto_sync": "credential-auto-sync-v1",
+                "credential_auto_sync_source": "exaone1",
+                "credential_auto_sync_model_id": "k-exaone_v2.5",
+            },
+        }
+        return [manual, sibling]
+
+    def test_unregistered_name_is_not_created_on_operator_credential(self):
+        # The upstream catalogue lists only k-exaone; the operator registered
+        # k-exaone_v2.5. Creating the catalogue name is refused on both the
+        # manual credential and the auto-synced sibling credential.
+        for credential in ("exaone1", "exaone2"):
+            planned = extra.plan_credential_models(
+                credential, "OpenAI", "https://api.exaone.ai/v1",
+                [{"id": "k-exaone", "mode": "chat"}], self._existing(),
+            )
+            self.assertEqual(planned, [], credential)
+
+    def test_operator_group_sibling_expansion_still_creates(self):
+        planned = extra.plan_credential_models(
+            "exaone3", "OpenAI", "https://api.exaone.ai/v1",
+            [{"id": "k-exaone_v2.5", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+        body = planned[0][1]
+        self.assertEqual(body["model_name"], "k-exaone_v2.5")
+        # Declared free is an explicit zero price, not a missing price.
+        self.assertEqual(body["litellm_params"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["litellm_params"]["output_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["output_cost_per_token"], 0.0)
+
+    def test_unused_credential_discovery_still_creates(self):
+        planned = extra.plan_credential_models(
+            "fresh", "OpenAI", "https://example.test/v1",
+            [{"id": "some-model", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+
+    def test_auto_row_sharing_another_credentials_operator_name_is_not_operator(self):
+        # This credential's auto-synced row is named acme_v2 only because its
+        # upstream id is vendor/acme_v2; another credential hand-registered
+        # acme_v2. Name equality alone must not turn the auto row into an
+        # operator group and block discovery on this credential.
+        existing = [
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/acme_v2",
+                    "litellm_credential_name": "other",
+                },
+                "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+            },
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/vendor/acme_v2",
+                    "litellm_credential_name": "mine",
+                },
+                "model_info": {
+                    "id": "dep-auto", "mode": "chat", "is_free": True,
+                    "credential_auto_sync": "credential-auto-sync-v1",
+                    "credential_auto_sync_source": "mine",
+                    "credential_auto_sync_model_id": "vendor/acme_v2",
+                },
+            },
+        ]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "acme", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "acme")],
+        )
+
+    def test_word_suffix_is_a_different_model_not_a_rename(self):
+        # A hand-registered qwen must not block qwen-max: only a version
+        # suffix (k-exaone against k-exaone_v2.5 above) is a renamed shadow.
+        existing = [{
+            "model_name": "qwen",
+            "litellm_params": {
+                "model": "openai/qwen",
+                "litellm_credential_name": "mine",
+            },
+            "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+        }]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "qwen-max", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "qwen-max")],
+        )
 
 
 if __name__ == "__main__":

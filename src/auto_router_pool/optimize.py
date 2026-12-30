@@ -21,6 +21,7 @@ Everything that is *not* money is a constraint, all at once:
     sum_c tpm[c] * x[r, c] >= need[r, "tpm"]         capacity the role proved it used
     sum_c rpm[c] * x[r, c] >= need[r, "rpm"]
     x[r, c] = 0                                      measured-failing / unmeasured candidates
+    objective coefficient *= quota scarcity[c]       remaining-quota pace dimension
     sum_{c in reserve} x[role, c] = 1                exploration slot
 
 The quality floor is a *vector*: one row per construct, each a separate
@@ -95,6 +96,26 @@ class Goal:
     # Explicit reasoning-capability bit from deployment metadata; None is unknown.
     reasoning: list = field(default_factory=list)
     require_reasoning: bool = False
+    # Provider-risk score per candidate rung: 0 means a weak provider (thin
+    # abuse monitoring or a hard usage cap such as a 5-hour quota) and 1 means
+    # a strong one. Minimising it as a final tie-break prefers strong providers
+    # everywhere and weak providers only where nothing else qualifies, which is
+    # how a weak model lands in the security tier instead of the general pool.
+    risk: list = field(default_factory=list)
+    # Remaining-quota scarcity multiplier per candidate (quota.scarcity):
+    # 1.0 is a model no quota governs or one spending at a sustainable pace,
+    # larger values charge a quota that is draining faster than the period
+    # until reset allows, and ``None`` is a quota-governed model with no
+    # measurement, which is ineligible rather than assumed unlimited.
+    quota: list = field(default_factory=list)
+    # Effort ordinal per candidate (minimal lowest). Only a lexicographic
+    # tie-break inside the minimum-cost set: when the spend log has not
+    # measured a reasoning multiplier, every rung of a model prices the same,
+    # and without this column the solver returns an arbitrary rung -- in
+    # production the highest one, which then sets every tier floor at the
+    # peak index. A lower rung that clears the same floor at the same
+    # measured cost is never the worse buy.
+    efforts: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -108,7 +129,7 @@ class Goal:
         """
         size = len(self.names)
         for name in ("in_usd", "reason_usd", "out_usd", "tpm", "rpm",
-                     "in_tokens", "out_tokens"):
+                     "in_tokens", "out_tokens", "efforts"):
             values = [float(value) for value in getattr(self, name)]
             if len(values) < size:
                 values.extend([0.0] * (size - len(values)))
@@ -135,6 +156,29 @@ class Goal:
         self.tools = tools
         reasoning, reasoning_missing = self._optional(self.reasoning)
         self.reasoning = reasoning
+        quota, quota_missing = self._optional(self.quota)
+        # An explicitly supplied column governs: a missing entry inside it
+        # is an unmeasured quota (ineligible), while no column at all means
+        # no candidate is quota-governed. An infinite scarcity is a measured
+        # zero remaining; both compile to the bound x = 0.
+        if self.quota:
+            self.quota = [
+                None if missed else value
+                for value, missed in zip(quota, quota_missing)
+            ]
+            self.banned = [
+                was or value is None or value == float('inf')
+                for was, value in zip(self.banned, self.quota)
+            ]
+        else:
+            self.quota = [1.0] * size
+        risk, risk_missing = self._optional(self.risk)
+        # A missing risk reading is not a measured weak provider: keep it as
+        # None so choose_pool scores it strong (penalty 0.0) instead of
+        # padding it to 0.0, which would read as weak and lose every tie.
+        self.risk = [
+            None if missed else value for value, missed in zip(risk, risk_missing)
+        ]
         for required, missing in (
             (self.require_tools, tool_missing),
             (self.require_reasoning, reasoning_missing),
@@ -181,6 +225,21 @@ class Goal:
         return [
             self.in_usd[index] + self.reason_usd[index] + self.out_usd[index]
             for index in range(len(self.names))
+        ]
+
+    def objective(self) -> list[float]:
+        """Quota-adjusted expected USD: the coefficient programs minimise.
+
+        Money stays the unit; a draining quota multiplies its model's bill
+        by the pace scarcity, so conservation is bought inside the same
+        program instead of by removing the model from a candidate list.
+        """
+        return [
+            # None/infinite scarcity is the bound x = 0; its coefficient is
+            # irrelevant and must stay finite for the solver.
+            price * multiplier
+            if multiplier is not None and multiplier != float("inf") else 0.0
+            for price, multiplier in zip(self.expected(), self.quota)
         ]
 
     def expected(self) -> list[float]:
@@ -276,7 +335,7 @@ def choose(
     rows, lows, highs, upper = _constraints(goal, floors)
     if not any(upper):
         return None
-    primary = np.asarray(goal.expected(), dtype=float)
+    primary = np.asarray(goal.objective(), dtype=float)
     requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
     if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
         raise ValueError("objectives must be finite vectors matching the candidates")
@@ -319,6 +378,32 @@ def choose(
     if not result.success or result.x is None:
         return None
     return int(np.argmax(result.x))
+
+
+def choose_one(name: str, goal: Goal, *, report: dict | None = None) -> int | None:
+    """Solve one candidate's rung binaries under every measured admission row.
+
+    A tier fallback is a one-choice problem: ``x[rung]`` is one only for the
+    selected effort, rung availability and capability constrain those columns,
+    and each quality coordinate contributes an independent floor inequality.
+    The primary objective is the exact per-run USD; callers can read the chosen
+    effort and receipt, never substitute another hand-picked rung after solve.
+    """
+    selected = choose(goal)
+    if report is not None:
+        report.update({
+            "model": name,
+            "admitted": selected is not None,
+            "reason": None if selected is not None else "infeasible",
+            "selected_effort": goal.names[selected] if selected is not None else None,
+            "price_usd": round(goal.expected()[selected], 10) if selected is not None else None,
+            "rungs": [
+                {"effort": effort, "price_usd": round(price, 10),
+                 "admissible": not goal.banned[index]}
+                for index, (effort, price) in enumerate(zip(goal.names, goal.expected()))
+            ],
+        })
+    return selected
 
 
 def quality_conflict(goal: Goal) -> dict:
@@ -444,11 +529,19 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     }
     cost = np.asarray(
         [
-            volume[role] * goals[role].expected()[index]
+            volume[role] * goals[role].objective()[index]
             for role, index in pairs
         ],
         dtype=float,
     )
+    # Provider risk per candidate rung: 0 means a weak provider (thin abuse
+    # monitoring or a hard usage cap such as a 5-hour quota), 1 means strong.
+    # Missing reads strong (1.0) so an unmeasured provider is never punished.
+    risk = np.asarray([
+        0.0 if goals[role].risk[index] is None
+        else (1.0 - float(goals[role].risk[index]))
+        for role, index in pairs
+    ], dtype=float)
     upper = [0.0 if goals[role].banned[index] else 1.0 for role, index in pairs]
     integrality = np.ones(len(pairs), dtype=int)
 
@@ -538,10 +631,11 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 row[position] = 1.0
             constrain(row, 1.0, 1.0)
 
-    def solve(active_rows, active_lows, active_highs):
-        """Solve the active MILP constraints with the unchanged cost objective."""
+    def solve(active_rows, active_lows, active_highs,
+              objective: np.ndarray | None = None):
+        """Solve the active MILP constraints with the given objective."""
         result = milp(
-            c=cost,
+            c=objective if objective is not None else cost,
             constraints=LinearConstraint(
                 np.array(active_rows),
                 cast(Any, np.asarray(active_lows, dtype=float)),
@@ -565,6 +659,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         )
 
     dropped = set()
+    attempted = []
     result = solve(rows, lows, highs)
     # A capacity floor is the rate the incumbent already served, and how much
     # that reading can be trusted is measured too: the turns behind it. When the
@@ -576,8 +671,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             capacity_rows, key=lambda item: (item[3], item[1], item[2])
         ):
             dropped.add(row_index)
-            if relaxed is not None:
-                relaxed.append("capacity:%s:%s" % (role, name))
+            attempted.append(f"capacity:{role}:{name}")
             result = solve(*without(dropped))
             if result is not None:
                 break
@@ -589,10 +683,24 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             break
         dropped |= distinct_rows[rank]
         result = solve(*without(dropped))
-        if result is not None and relaxed is not None:
-            relaxed.append("distinctness:%s" % ROLES.get(rank, rank))
+        attempted.append(f"distinctness:{ROLES.get(rank, rank)}")
     if result is None:
         return None
+    if relaxed is not None:
+        relaxed.extend(attempted)
+
+    # Optimise risk only after the final feasible constraint set is known. The
+    # cost optimum belongs to that set, including any reported relaxations, and
+    # must stay fixed for both the risk pass and the incumbent-pin passes.
+    cost_optimum = float(result.fun)
+    if np.any(risk > 0):
+        risk_rows, risk_lows, risk_highs = without(dropped)
+        risk_rows.append([float(value) for value in cost])
+        risk_lows.append(float("-inf"))
+        risk_highs.append(cost_optimum + 1e-9)
+        result = solve(risk_rows, risk_lows, risk_highs, objective=risk)
+        if result is None:
+            return None
 
     # Incumbency is a tie-break *inside* the optimal set, not a filter on the
     # candidate list. The pinned solve adds ``cost <= optimum`` and one equality
@@ -600,15 +708,15 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # when it is part of a minimum-cost assignment; a cheaper pool wins. Applied
     # as a pre-filter instead, incumbency shrinks a role's candidate list before
     # the program runs, which can leave two roles no choice but to share a model.
+    final_rows, final_lows, final_highs = without(dropped)
     if pins:
-        best = float(result.fun)
         base = without(dropped)
         pinned_rows = [list(row) for row in base[0]]
         pinned_lows = list(base[1])
         pinned_highs = list(base[2])
         pinned_rows.append([float(value) for value in cost])
         pinned_lows.append(float("-inf"))
-        pinned_highs.append(best + 1e-9)
+        pinned_highs.append(cost_optimum + 1e-9)
         for role, name in pins.items():
             if role not in goals or not isinstance(name, str):
                 continue
@@ -624,7 +732,12 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             for position in positions:
                 row[position] = 1.0
             trial = solve(
-                pinned_rows + [row], pinned_lows + [1.0], pinned_highs + [1.0]
+                pinned_rows + [row], pinned_lows + [1.0], pinned_highs + [1.0],
+                # A surviving incumbent is a tie-break, so it is honoured even
+                # against the provider-risk pass: the pin keeps its role when
+                # it belongs to a minimum-cost assignment, whatever the risk
+                # tie-break would otherwise have picked.
+                objective=risk,
             )
             if trial is None:
                 # This incumbent is not part of any assignment at this cost, so
@@ -635,6 +748,39 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             pinned_rows = pinned_rows + [row]
             pinned_lows = pinned_lows + [1.0]
             pinned_highs = pinned_highs + [1.0]
+        final_rows, final_lows, final_highs = pinned_rows, pinned_lows, pinned_highs
+
+    # Lexicographic effort stage: money is fixed at its optimum (a row, not
+    # an epsilon), then the pool buys the least reasoning that still clears
+    # every floor. Without it, equal-priced rungs -- the normal case while
+    # the effort multiplier is unmeasured -- resolve to whichever rung the
+    # solver happens to return, and the live pool published max for
+    # every role and tier.
+    effort_cost = np.asarray(
+        [
+            volume[role] * float(goals[role].efforts[index] or 0.0)
+            for role, index in pairs
+        ],
+        dtype=float,
+    )
+    if effort_cost.any():
+        rows_at_optimum = [list(row) for row in final_rows]
+        lows_at_optimum = list(final_lows)
+        highs_at_optimum = list(final_highs)
+        if not pins:
+            rows_at_optimum.append([float(value) for value in cost])
+            lows_at_optimum.append(float("-inf"))
+            highs_at_optimum.append(cost_optimum + 1e-9)
+        if np.any(risk > 0):
+            rows_at_optimum.append([float(value) for value in risk])
+            lows_at_optimum.append(float("-inf"))
+            highs_at_optimum.append(float(risk @ result.x) + 1e-9)
+        trial = solve(
+            rows_at_optimum, lows_at_optimum, highs_at_optimum,
+            objective=effort_cost,
+        )
+        if trial is not None:
+            result = trial
 
     picked = {}
     for position, (role, index) in enumerate(pairs):
@@ -643,3 +789,282 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     return picked if len(picked) == len(goals) else None
 
 
+
+
+@dataclass
+class Rung:
+    """One candidate column of the membership relaxation: a model at one effort.
+
+    ``scores`` holds the measured coordinates; ``cost`` is the run USD;
+    ``capacity`` is the proven (rpm, tpm) of the model's live deployments;
+    ``banned`` names the safety rule that fixes the column at zero (contract,
+    availability_zero, unsupported_effort, missing_measure). A banned column is
+    never relaxed.
+    """
+
+    model: str
+    effort: str
+    scores: dict
+    cost: float = 0.0
+    capacity: tuple = (0.0, 0.0)
+    banned: str | None = None
+
+
+def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
+                     ceiling: dict | None = None, want: int = 1,
+                     scale: dict | None = None, fixed=(),
+                     limit: dict | None = None) -> dict:
+    """Smallest reported relaxation that gives a tier ``want`` members.
+
+    The tier's membership is one elastic MILP over binary rung columns
+    ``y[r]`` with non-negative slack per constraint::
+
+        sum_{r in m} y[r] <= 1                       one rung per model
+        s[d] >= (floor[d] - slack[d] - score[r, d]) * y[r]   elastic floor
+        t[d] >= (score[r, d] - ceiling[d]) * y[r]            elastic ceiling
+        sum_r y[r] >= want
+        y[r] = 0                                     banned (safety) columns
+        y[r] = 1                                     ``fixed`` (model, effort):
+                                                     a member the unrelaxed
+                                                     program admitted keeps its
+                                                     rung, so a relaxed floor
+                                                     never moves it to a
+                                                     cheaper, weaker rung
+
+    and a lexicographic objective, each stage fixed before the next:
+
+        1. minimise sum_d s[d] / scale[d]    the floor is the most important
+                                             relaxable row: minimised first,
+                                             so it is the last to give way
+        2. minimise sum_d t[d] / scale[d]    the cell ceiling only narrows a
+                                             tier, so it widens before the
+                                             floor drops
+        3. maximise sum_r y[r] * (1 + capacity share)   admit every candidate
+                                             inside the relaxed cell, larger
+                                             proven RPM/TPM first
+        4. minimise sum_r cost[r] * y[r]     cheapest rung of each model
+        5. minimise sum_r position[r] * y[r] a unique, deterministic optimum
+
+    ``scale`` is the measured resolution per coordinate, so a slack is counted
+    in resolvable steps rather than raw points; a coordinate with no
+    resolution counts in points. ``limit`` bounds a floor's slack
+    (``s[d] <= limit[d]``): the caller derives it from the next-lower anchor,
+    so a relaxed tier never admits a model weaker than the tier beneath it.
+    ``want`` is lowered to the number of models with an admissible column and
+    the shortfall is reported as unrelaxable, naming every safety rule that
+    removed a candidate. Never raises for an infeasible instance: the report
+    is the answer.
+    """
+    solver = _solver()
+    scale = scale or {}
+    slack = slack or {}
+    ceiling = ceiling or {}
+    limit = limit or {}
+    columns = sorted(range(len(rungs)), key=lambda i: (rungs[i].model, rungs[i].effort))
+    ordered = [rungs[i] for i in columns]
+    upper: list[float] = []
+    banned: dict[str, set] = {}
+    pinned = {(model, effort) for model, effort in fixed or ()}
+    pinned_banned: dict[str, list[str]] = {}
+    for rung in ordered:
+        reason = rung.banned
+        if reason is None and any(d not in rung.scores for d in floor):
+            reason = "missing_measure"
+        if reason is None:
+            # A column whose shortfall exceeds the floor's slack limit can
+            # never be chosen: it would be weaker than the tier beneath.
+            for dimension in sorted(limit):
+                if dimension not in floor:
+                    continue
+                bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+                if bound - float(rung.scores[dimension]) > float(limit[dimension]) + 1e-12:
+                    reason = f"floor_limit:{dimension}"
+                    break
+        upper.append(0.0 if reason else 1.0)
+        if reason:
+            banned.setdefault(rung.model, set()).add(reason)
+            if (rung.model, rung.effort) in pinned:
+                pinned_banned.setdefault(rung.model, []).append(reason)
+    admissible_models = sorted({
+        rung.model for rung, bound in zip(ordered, upper) if bound
+    })
+    excluded = {
+        model: sorted(reasons) for model, reasons in sorted(banned.items())
+        if model not in admissible_models
+    }
+    target = min(max(int(want), 0), len(admissible_models))
+    unrelaxable: list[dict] = [] if target >= want else [{
+        "constraint": "min_members",
+        "short_by": int(want) - target,
+        "reasons": sorted({
+            reason for reasons in banned.values() for reason in reasons
+        }) or ["no_candidate"],
+        "excluded": excluded,
+    }]
+    if pinned_banned:
+        # A fixed member that a floor_limit or hard quality ban pins at zero
+        # is reported explicitly: the strict program admitted it, the
+        # relaxation then removed it, and nothing replaced it. It is never
+        # silently dropped from the widened tier.
+        unrelaxable.append({
+            "constraint": "fixed_ban",
+            "short_by": 0,
+            "reasons": sorted({reason for reasons in pinned_banned.values()
+                               for reason in reasons}),
+            "excluded": pinned_banned,
+        })
+    report = {
+        "want": int(want),
+        "target": target,
+        "members": [],
+        "relaxations": [],
+        "unrelaxable": unrelaxable,
+        "status": "feasible",
+    }
+    if not target:
+        report["status"] = "unrelaxable" if want else "feasible"
+        return report
+    if solver is None:
+        report["status"] = "unresolved"
+        return report
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
+    floor_dims = sorted(floor)
+    ceil_dims = sorted(ceiling)
+    size = len(ordered)
+    offset_s = size
+    offset_t = size + len(floor_dims)
+    width = offset_t + len(ceil_dims)
+
+    def constrain(values, low=-np.inf, high=np.inf):
+        """Append one row of the elastic program."""
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    rows: list[list[float]] = []
+    lows: list[float] = []
+    highs: list[float] = []
+    # One rung per model: a model may not take two effort rungs at once.
+    for model in sorted(set(admissible_models) | set(banned)):
+        row = [0.0] * width
+        for position, rung in enumerate(ordered):
+            if rung.model == model:
+                row[position] = 1.0
+        constrain(row, high=1.0)
+    # Elastic floor: the chosen rung's score may fall below the floor by s[d].
+    for slot, dimension in enumerate(floor_dims):
+        bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+        for position, rung in enumerate(ordered):
+            if not upper[position]:
+                continue
+            gap = bound - float(rung.scores.get(dimension, 0.0))
+            if gap <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_s + slot] = 1.0
+            row[position] = -gap
+            constrain(row, low=0.0)
+    # Elastic ceiling: the chosen rung's score may exceed the cell top by t[d].
+    for slot, dimension in enumerate(ceil_dims):
+        for position, rung in enumerate(ordered):
+            if not upper[position] or dimension not in rung.scores:
+                continue
+            excess = float(rung.scores[dimension]) - float(ceiling[dimension])
+            if excess <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_t + slot] = 1.0
+            row[position] = -excess
+            constrain(row, low=0.0)
+    # At least ``target`` members: the tier needs a fallback list.
+    count = [1.0] * size + [0.0] * (width - size)
+    constrain(count, low=float(target))
+
+    def weight(dimension):
+        """Slack is counted in measured resolution steps."""
+        step = float(scale.get(dimension) or 0.0)
+        return 1.0 / step if step > 0 else 1.0
+
+    floor_cost = [0.0] * width
+    for slot, dimension in enumerate(floor_dims):
+        floor_cost[offset_s + slot] = weight(dimension)
+    ceil_cost = [0.0] * width
+    for slot, dimension in enumerate(ceil_dims):
+        ceil_cost[offset_t + slot] = weight(dimension)
+    rpm_peak = max((rung.capacity[0] for rung in ordered), default=0.0) or 1.0
+    tpm_peak = max((rung.capacity[1] for rung in ordered), default=0.0) or 1.0
+    capacity = [
+        -(1.0 + 0.5 * (rung.capacity[0] / rpm_peak + rung.capacity[1] / tpm_peak))
+        for rung in ordered
+    ] + [0.0] * (width - size)
+    money = [float(rung.cost) for rung in ordered] + [0.0] * (width - size)
+    position = [float(index) for index in range(size)] + [0.0] * (width - size)
+    integrality = np.asarray([1] * size + [0] * (width - size), dtype=int)
+    pinned = {(model, effort) for model, effort in fixed or ()}
+    lower = [
+        1.0 if bound and (rung.model, rung.effort) in pinned else 0.0
+        for rung, bound in zip(ordered, upper)
+    ]
+    bounds = Bounds(
+        np.asarray(lower + [0.0] * (width - size), dtype=float),
+        np.asarray(upper + [np.inf] * (width - size), dtype=float),
+    )
+    solution = None
+    for objective in (floor_cost, ceil_cost, capacity, money, position):
+        result = milp(
+            c=np.asarray(objective, dtype=float),
+            constraints=LinearConstraint(
+                np.asarray(rows, dtype=float),
+                cast(Any, np.asarray(lows, dtype=float)),
+                cast(Any, np.asarray(highs, dtype=float)),
+            ),
+            integrality=integrality, bounds=bounds,
+        )
+        if not result.success or result.x is None:
+            report["status"] = "unresolved"
+            return report
+        solution = result.x
+        optimum = float(np.dot(objective, solution))
+        # Fix the stage optimum with a tolerance scaled to its magnitude, so
+        # the next stage cannot trade it away.
+        tolerance = 1e-7 * max(1.0, abs(optimum))
+        constrain(objective, high=optimum + tolerance)
+    assert solution is not None
+    report["members"] = [
+        (rung.model, rung.effort)
+        for index, rung in enumerate(ordered) if solution[index] > 0.5
+    ]
+    chosen = [rung for index, rung in enumerate(ordered) if solution[index] > 0.5]
+    # The reported amount is the exact slack the admitted members need, not the
+    # solver's slack variable, which may sit anywhere inside a fixed tolerance.
+    for dimension in floor_dims:
+        bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+        amount = max(
+            [bound - float(rung.scores[dimension]) for rung in chosen] + [0.0]
+        )
+        if amount > 0:
+            report["relaxations"].append({
+                "constraint": f"floor:{dimension}", "amount": round(amount, 6),
+                "reason": f"fewer than {target} models clear the floor",
+            })
+    for dimension in ceil_dims:
+        amount = max(
+            [float(rung.scores[dimension]) - float(ceiling[dimension])
+             for rung in chosen if dimension in rung.scores] + [0.0]
+        )
+        if amount > 0:
+            report["relaxations"].append({
+                "constraint": f"ceiling:{dimension}", "amount": round(amount, 6),
+                "reason": f"fewer than {target} models fit inside the score cell",
+            })
+    report["status"] = membership_status(report)
+    return report
+
+
+def membership_status(report: dict) -> str:
+    """A denied pin is a diagnostic, not necessarily a missing member."""
+    if report["target"] < report["want"]:
+        return "relaxed_short" if report["relaxations"] else "unrelaxable"
+    return "relaxed" if report["relaxations"] else "feasible"
