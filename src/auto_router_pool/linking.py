@@ -148,19 +148,25 @@ def aa_evidence(rows: list[dict], cache: dict,
     index scale. That link is derived from the fixed population pinned in
     the evidence file (``fixed_reference`` and ``fixed_distributions``,
     from ``load_pinned_population``) so adding a model to the cache cannot
-    move an existing linked value. Without a pin it falls back to the live
-    cache, the same fallback a malformed pin gets in
-    ``load_external_evidence``.
+    move an existing linked value. With a pinned reference but a missing
+    or malformed task-distribution pin there is no live fallback either:
+    a composite-less group keeps a ``None`` value rather than a linked
+    value rebuilt from the growing cache. Only with no pin at all does
+    it fall back to the live cache, the same fallback a malformed pin
+    gets in ``load_external_evidence``.
     """
     base_models = base_models or {}
     # Task-score distributions for linking a group that AA measured on
     # tasks but never gave a composite index: the pinned fixed population
     # when one is supplied, the live cache only as the no-pin fallback.
+    # A pinned reference with no task pin must not mix the fixed scale
+    # with live distributions, or cache growth moves the linked value.
     distributions: dict[str, list[float]] = {}
     if fixed_distributions is not None:
         distributions = {task: sorted(values)
                          for task, values in fixed_distributions.items()}
     for entry in (() if fixed_distributions is not None
+                  or fixed_reference is not None
                   else (cache or {}).values()):
         if not isinstance(entry, dict):
             continue
@@ -286,8 +292,10 @@ def load_pinned_population(
     """``(reference, task_distributions)`` pinned in the evidence file.
 
     Either element is None when the file or that part of the pin is
-    absent or malformed; the caller then falls back to the live cache
-    for that part, as ``load_external_evidence`` does.
+    absent or malformed. With no reference pin the caller falls back to
+    the live cache, as ``load_external_evidence`` does; with a reference
+    pin but no task-distribution pin, ``aa_evidence`` makes no linked
+    value instead of rebuilding distributions from the live cache.
     """
     try:
         payload = json.loads(path.read_text())

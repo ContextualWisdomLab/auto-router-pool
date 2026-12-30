@@ -955,8 +955,11 @@ def main(argv=None) -> int:
 
     # The live-fallbacks cron passes no --home, so settings.home can be the
     # stale default state directory while the refresh tick maintains the
-    # cache beside the env and price files. Read evidence from the first
-    # state home that actually holds it, in the same order cooling uses.
+    # cache beside the env and price files. Each state file is resolved
+    # from the homes that actually hold it, in the same order cooling
+    # uses: the evidence file in particular is not read from the AA
+    # cache's home, which falls back to the stale default when no cache
+    # exists anywhere and would miss evidence beside the env/price files.
     def _read_state(filename):
         # Freshest copy wins: a stale cache in the default home must not
         # shadow the refresh-maintained one beside the env/price files.
@@ -976,14 +979,16 @@ def main(argv=None) -> int:
             return {}, settings.home
         return best[1], best[2]
 
-    aa_cache, evidence_home = _read_state("auto-pool-aa-cache.json")
+    aa_cache, _ = _read_state("auto-pool-aa-cache.json")
     loaded, _ = _read_state("auto-pool-base-models.json")
+    _, evidence_home = _read_state(linking.EVIDENCE_FILENAME)
     base_models = {str(k): str(v) for k, v in loaded.items()}
     reference = linking.aa_reference(aa_cache)
     # Fixed reference population: a composite-less AA model's linked value
     # is derived from the population pinned in the evidence file, so cache
     # growth cannot move it (linking.py). No pin falls back to the live
-    # cache, as a malformed pin does for external evidence.
+    # cache, as a malformed pin does for external evidence; a pinned
+    # reference without its task-distribution pin makes no linked value.
     pinned_reference, pinned_distributions = linking.load_pinned_population(
         evidence_home / linking.EVIDENCE_FILENAME)
     evidence = linking.merge_evidence(

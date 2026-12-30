@@ -976,6 +976,44 @@ class RemovalTest(unittest.TestCase):
                 self.assertIn("id-gone", catalog.load_pending_removals(home))
                 self.assertEqual(catalog.load_removed(home), {})
 
+    def test_sync_does_not_ledger_a_removal_without_readback(self):
+        # The delete readback is unavailable (malformed JSON from an
+        # exception-propagating client), so the action stays "removed"
+        # with remove_readback_unavailable. That unconfirmed deletion
+        # must not enter the removal ledger; the pending intent stays
+        # for reconciliation instead.
+        class Gone(FakeClient):
+            reads = 0
+
+            def get(self, path, timeout=None):
+                Gone.reads += 1
+                if Gone.reads == 1:
+                    return {"data": [
+                        {"model_name": "gone", "model_info": {
+                            "id": "id-gone", "mode": "chat"}},
+                        {"model_name": "anchor", "model_info": {
+                            "id": "id-anchor", "mode": "chat"}},
+                    ]}
+                raise json.JSONDecodeError("bad", "x", 0)
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                report = catalog.sync(Gone(), [], home, apply=True)
+            receipt = [item for item in report["actions"]
+                       if item.get("model") == "gone"
+                       and item.get("action") == "removed"]
+            self.assertEqual(len(receipt), 1)
+            self.assertEqual(receipt[0]["detail"], "remove_readback_unavailable")
+            self.assertEqual(report["removed"], [])
+            self.assertEqual(catalog.load_removed(home), {})
+            self.assertIn("id-gone", catalog.load_pending_removals(home))
+
     def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
