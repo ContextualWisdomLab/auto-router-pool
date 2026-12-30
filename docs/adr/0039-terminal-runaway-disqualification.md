@@ -42,7 +42,9 @@ when it succeeded and either:
 - completion_tokens >= 8,192 and reasoning_tokens >= completion_tokens
   (all output was reasoning; nothing was answered), or
 - completion_tokens is exactly a power-of-two cap
-  (8,192 / 16,384 / 32,768 / 65,536 / 131,072), whoever imposed it.
+  (8,192 / 16,384 / 32,768 / 65,536 / 131,072) and the response
+  carries no answer content, whoever imposed the cap. A long answer
+  filling a client cap is not counted.
 
 Rates over the 7 days before 2026-12-30 20:58 KST, successful rows:
 
@@ -107,3 +109,41 @@ real answer counts as runaway; at the observed rates that shape is
 rare outside the incident group, and a truncated answer from the
 resort is a failure either way. If LiteLLM starts recording
 `finish_reason = "length"`, that field should replace the cap proxy.
+
+## Adversarial review (2026-12-30)
+
+The claim was attacked before it was relied on. Decomposition of the
+incident group's 79 rows (7 days to 2026-12-30 20:58 KST, 3,765
+successful rows in the anchored window): 48 both all-reasoning and
+cap, 19 all-reasoning only, 12 cap-only. All 12 cap-only rows had
+empty content and prompt tokens 71,478-295,091: no answer, not a
+long answer. Removing cap-only entirely leaves 67/3,765 = 1.78%,
+Wilson lower bound 1.40%, still above the 0.5% ceiling, so the
+exclusion does not depend on the cap proxy. Across non-router
+groups there were 14 cap-only rows and exactly 1 carried content
+(lfm-3-1.7b, n=100, below the sample floor); the cap criterion was
+narrowed to require empty content so that shape is never counted.
+
+Exposure bias is real but does not explain the rate: the incident
+group's mean prompt was 123,375 tokens against 15,627 for
+claude-opus-5-5, yet inkling-2-small (138,549) and k-exaone_v2.5
+(119,309) carried similar prompts with 0 and 2 runaway rows.
+Stratified at prompt >= 100,000 tokens the incident group ran
+74/2,404 = 3.08% against 4/22,514 = 0.018% for all other
+non-router groups. Below 32,000 prompt tokens it ran 0/833, so the
+failure is long-context behaviour; transit exclusion is broader
+than the evidence for short calls, and stands only because a
+fallback hop inherits the failed long-context traffic, not because
+the group fails generally.
+
+Remaining limits: the 0.5% ceiling was set after observing the gap
+and has no holdout validation, though any ceiling between the next
+group's 0.20% and the incident lower bound 1.69% gives the same
+verdict; runaway rows cluster on 2026-12-29 and 2026-12-30 (17/904
+and 62/2,638, zero in 223 rows before), so the Wilson interval
+overstates independence; the denominator is successful rows and
+client-cut loops record as success, which is why they are visible
+at all, and only 6 failure rows exist for the group, so including
+them moves the rate from 79/3,765 to 79/3,771. Effect on client
+repetition stops after exclusion is not yet measured over a
+comparable window.
