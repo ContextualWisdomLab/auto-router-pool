@@ -740,6 +740,73 @@ reads/writes kept disjoint from uncached input. A partial export writes
 `complete=false` plus a resumable page cursor instead of reporting its own sum
 as the total. See [docs/attempt-ledger.md](docs/attempt-ledger.md).
 
+## Failure-driven escalation and finer tiers
+
+A failed task is allowed to climb to a stronger model-and-effort combination,
+and the climb is designed on two separate paths
+([docs/escalation-tiering.md](docs/escalation-tiering.md),
+[ADR 0039](docs/adr/0039-escalation-tiering.md)):
+
+**The runtime path stays inside LiteLLM's own fallback scope.** A failed
+request retries the next entry of its tier, then hands off to the next tier
+through the edges `apply.ensure_tier_fallbacks` already publishes. The climb's
+direction is the taxonomy's quality order, weakest to strongest, and media
+tiers never climb to text. Nothing about a deployment is rewritten at request
+time: `escalation.runtime_escalation_ladder` derives, read-only, the chain a
+failed request would follow from the published tier map and reports where the
+published graph cannot express the climb (`terminal`, `empty_tier`).
+
+**The refresh path feeds failure history into the next solve.** Per-tick
+failures are recorded as `group@effort` counts in
+`<home>/escalation-failures.json` and compiled by `escalation.solve_inputs`
+into inputs of the *same* linear program, never a post-filter: quality misses
+raise the tier's quality floor by one measured `assign.resolution` step per
+recorded miss (never when the resolution itself is unmeasured), escalation-worthy
+failures inflate the expected run cost the objective already charges, and a
+combination measured as escalating twice or more leaves the next solve's
+candidate set. A 429 and a structural 4xx never exclude a model on their own:
+the cooldown and the repair passes own those.
+
+### Escalation criteria
+
+A response is a **hit** when it is non-empty, carries the tool call a
+tool-bearing request needs, and clears the quality bar where one is measured.
+Everything else is a miss, and each miss is one of six types:
+`http_4xx` (structural, escalated never), `http_429` (cooldown's job, escalated
+never), `http_5xx`, `timeout`, `empty_response` and `quality_miss` (the four
+escalation-worthy types). Escalation happens only when the failure type is
+escalation-worthy, LiteLLM's own in-place retries are exhausted
+(`retry_count >= 2`), and a stronger published tier exists; an active cooldown
+moves the request on but is deployment state, not a quality verdict, so it does
+not withhold the climb. The climb is one rung at a time: a higher effort, or
+the weakest measured member of the next tier up.
+
+### The finer tier axis
+
+`assign.schedule` already derives the tier *count* the measured ladders
+support. `tiers.subdivide_tiers` derives, from the same ladders alone, the
+sub-cells a published tier could split into: one sub-cell per distinct
+measured rung value, each sub-cell's floor the next measured anchor below it
+-- or its own value when no weaker anchor exists, because a floor with no
+measured anchor beneath it would be a written-down band. There is no fixed
+1/2/6-point band anywhere in the split. The split is planning evidence
+(`tier_refinement` in the run report), not a published tier map: the engine
+accepts at most eight tiers, and publishing a finer map is the LP's decision
+on its own measured levels.
+
+### The classifier's instructions
+
+The decision model receives full instructions, not a one-pass "which tier"
+question (`tiers.classifier_instructions`, published as
+`classification_prompt`): the input signals in fixed order (the output's
+completion condition first, then whether the answer is directly in the input,
+whether several systems' relationships must be read together, whether tools
+are needed and their procedure is fixed, and how a short continuation request
+inherits the difficulty of what it continues), each published tier's own
+definition, the output format (exactly one published tier name, nothing else)
+and the catch-all rule. Context length, item counts and image presence are
+evidence about the completion condition, never about difficulty on their own.
+
 ## Cost order inside a tier
 
 A tier is a fallback list, so its order is a price decision: LiteLLM tries the

@@ -2313,7 +2313,12 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
         "classification_examples": "\n".join(
             examples[tier] for tier in published if tier in examples
         ),
-        "classification_prompt": classifier_prompt(published, fallback_tier),
+        # ADR 0039: the decision model receives the full instructions — input
+        # signals, each published tier's own definition, output format and the
+        # catch-all — not a one-pass "which tier" question.
+        "classification_prompt": classifier_instructions(
+            published, fallback_tier, definitions
+        ),
         "fallback_tier": fallback_tier,
     }
 
@@ -2863,3 +2868,117 @@ def build(
         tiers[name] = published_names
         configs[name] = published_configs
     return tiers, configs
+
+
+# ---------------------------------------------------------------------------
+# Finer tier axis, measured per rung (see docs/escalation-tiering.md)
+# ---------------------------------------------------------------------------
+
+def subdivide_tiers(tier_map: dict, ladders: dict, dimensions=None) -> dict:
+    """The finer tier axis the measured rungs support, per published tier.
+
+    A published tier is one score cell: every member's assumed rung sits inside
+    one measured band. The task taxonomy already splits the *task* finer than
+    the four roles, and ``assign.schedule`` derives the tier *count* the roster
+    supports. What is still coarse is the axis *inside* a tier when its members
+    were admitted at different measured rungs of a wide roster: this function
+    re-derives, from the ladders alone, the sub-cells each tier could be split
+    into and the quality floor each sub-cell proves.
+
+    Every boundary comes from a measurement. Each distinct measured rung value
+    is one sub-cell boundary, and a sub-cell's floor is the next measured
+    anchor below it — the same rule the relaxation order uses — or its own
+    value when no weaker anchor exists, because a floor with no measured anchor
+    beneath it would be a written-down band. A member with no measured rung
+    yields no cell and no floor.
+
+    Read-only planning evidence (``tier_refinement`` in the run report): the
+    engine accepts at most eight tiers, so the split is published only where
+    the router's tier count still has room and the cell boundary is measured.
+    Returns ``{tier: [{"floor": float, "members": [(model, effort), ...]}]}``.
+    """
+
+    def rung_index(model, effort):
+        variants = (ladders or {}).get(model) or {}
+        entry = variants.get(effort) or {}
+        dims = entry.get("dims") or {}
+        if dims:
+            return min(dims[d] for d in dims)
+        return entry.get("index")
+
+    out: dict = {}
+    for tier, entries in (tier_map or {}).items():
+        measured = []
+        for model, effort in entries or []:
+            if isinstance(model, tuple):
+                model, effort = model
+            value = rung_index(model, effort)
+            if value is not None:
+                measured.append((value, model, effort))
+        if not measured:
+            out[tier] = []
+            continue
+        measured.sort()
+        cells: list[list] = []
+        for value, model, effort in measured:
+            if cells and cells[-1][-1][0] == value:
+                cells[-1].append((value, model, effort))
+            else:
+                cells.append([(value, model, effort)])
+        out[tier] = [
+            {
+                "floor": cells[index - 1][0][0] if index else cell[0][0],
+                "members": [(model, effort) for _, model, effort in cell],
+            }
+            for index, cell in enumerate(cells)
+        ]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Decision-model instructions (ADR 0039)
+# ---------------------------------------------------------------------------
+
+_SIGNALS = (
+    "입력 신호는 다음 순서로 봅니다. (1) 산출물의 완료 조건이 무엇인지 — 텍스트, "
+    "코드 변경, 이미지, 비디오 중 무엇인지 먼저 판정합니다. (2) 정답이 입력·규칙에 "
+    "직접 드러나는지, 아니면 여러 근거의 해석과 가설 검증이 필요한지. (3) 여러 "
+    "시스템·파일·문서의 관계를 함께 봐야 하는지. (4) 도구 호출이 필요한지와 그 절차가 "
+    "이미 정해져 있는지. (5) 문맥 길이와 이전 대화의 진행 상태 — '계속' 같은 짧은 "
+    "요청은 이어서 수행할 작업의 난도로 판정합니다. 문맥 길이, 항목 수, 이미지 첨부 "
+    "여부, 도구 호출 수 자체는 난도의 근거가 아니라 완료 조건의 근거입니다."
+)
+
+
+_OUTPUT_FORMAT = (
+    "출력은 반드시 게시된 tier 이름 하나만 포함합니다. 이유, 점수, tier 조합, "
+    "새 이름을 덧붙이지 않습니다. 게시된 tier 목록에 없는 이름은 오답입니다."
+)
+
+
+def classifier_instructions(published, fallback: str | None = None,
+                            definitions: dict | None = None) -> str:
+    """Full decision-model instructions: signals, tier definitions, format.
+
+    ``published`` names the tiers this router publishes; only those are
+    described and only those are legal answers. ``definitions`` supplies each
+    tier's own wording (``AUTO_DEFINITIONS``); a tier without a definition is
+    named without one rather than paraphrased. ``fallback`` is the catch-all.
+    """
+    present = [tier for tier in TASK_TIERS if tier in set(published)]
+    lines = [
+        "요청을 정확히 하나의 tier로 분류하는 것이 이 작업의 전부입니다.",
+        _SIGNALS,
+        "판정 기준:",
+    ]
+    for tier in present:
+        definition = (definitions or {}).get(tier)
+        lines.append(f"- {tier}: {definition}" if definition else f"- {tier}")
+    lines.append(_OUTPUT_FORMAT)
+    if fallback and fallback in set(published):
+        if "가" <= fallback[-1:] <= "힣":
+            lines.append("어느 tier에도 확신이 없으면 "
+                         f"{_josa(fallback, '으로', '로')} 분류합니다.")
+        else:
+            lines.append(f"어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다.")
+    return "\n".join(lines)
