@@ -1025,3 +1025,19 @@ sequence tiebreak the receipt contract does not carry.
   `quota_pace_reserved`): usage-based routing shares traffic among a
   tier's deployments, so membership is allocation and fallback order
   conserves nothing.
+
+- Quota resets and worth are append-only history, not state
+  (`quota_history.py`, ADR 0025 amendment 2026-12-30): every applied
+  tick appends its OAuth quota observations to
+  `oauth-quota-history.jsonl`; a reset line records the actual reset
+  instant (new window start, `next_reset_at - window_seconds`), whether
+  it was early, the closing window's used share, and its worth in USD
+  (`worth_usd`, the LiteLLM spend-log success sum over the closing
+  window for the provider's native subscription deployments, plus
+  `worth_full_window_usd = worth_usd / used_fraction`). Before this,
+  the only persisted quota state was the overwritten exhausted-id list
+  and the rate-limit episode file's latest announced reset, so the
+  early Pro resets of 2026-12-29/30 left no reset record. Worth is
+  measured for the model mix that ran, not a subscription constant; a
+  provider with no native deployment or a free account sharing the
+  paid deployments records `worth_usd: null` with a reason, never 0.
