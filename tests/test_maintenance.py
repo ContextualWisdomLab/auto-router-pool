@@ -621,6 +621,23 @@ class CooldownCapTest(unittest.TestCase):
         self.probe.assert_not_called()
         self.assertEqual(report["capped"][0]["capped_to"], maintenance.COOLDOWN_CAP)
 
+    def test_cap_only_still_needs_redis_for_the_ttl_cap(self):
+        # Cap-only skips the probes, not Redis: shortening the TTL is Redis
+        # work, so an unreadable Redis config must stay an explicit error
+        # instead of a silent success that leaves the TTL at minutes.
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(
+                    maintenance, "REDIS_CONF", Path(home) / "missing.conf"
+                ), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            report = maintenance.repair_cooldowns(
+                FakeClient(), [dict(self.ROW)], Path(home), apply=True,
+                cap_only=True,
+            )
+        probe.assert_not_called()
+        self.assertEqual(report["error"], "redis_config_unavailable")
+        self.assertEqual(report["cleared"], 0)
+
 
 class SupportedParametersTest(unittest.TestCase):
     def test_exact_match_precedes_normalized_suffix_and_provider_values(self):
