@@ -3109,13 +3109,46 @@ def sync_unused_credentials(
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     except ValueError:
         # Undecodable bytes (a legacy non-UTF-8 state file; UnicodeDecodeError
-        # is a ValueError) and malformed JSON are corrupt content, the same
-        # as a corrupt cursor-cloud snapshot: start from empty state so the
-        # sync recovers and an apply run rewrites a valid file, instead of
-        # failing every run until the file is deleted by hand. An unreadable
-        # file (OSError) still propagates: that is not proof the state is
-        # empty.
+        # is a ValueError) and malformed JSON are corrupt content. Starting
+        # from empty state would silently drop pending_cleanup obligations:
+        # the gateway deployments they track would never be deleted. Salvage
+        # that one record from the raw text when it is still parseable, keep
+        # the corrupt bytes beside the state file for inspection, and fail
+        # closed when a pending_cleanup record is present but unreadable.
+        # An unreadable file (OSError) still propagates: that is not proof
+        # the state is empty.
+        raw = state_path.read_bytes().decode("utf-8", errors="ignore")
         state = {}
+        marker = raw.find('"pending_cleanup"')
+        if marker >= 0:
+            salvaged = None
+            brace = raw.find("{", marker)
+            if brace >= 0:
+                depth = 0
+                for index in range(brace, len(raw)):
+                    if raw[index] == "{":
+                        depth += 1
+                    elif raw[index] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            try:
+                                salvaged = json.loads(raw[brace:index + 1])
+                            except ValueError:
+                                salvaged = None
+                            break
+            if not isinstance(salvaged, dict):
+                raise RuntimeError(
+                    "unused-credentials sync state is corrupt and its "
+                    "pending_cleanup record cannot be recovered; refusing "
+                    "to drop cleanup obligations"
+                )
+            state = {"pending_cleanup": salvaged}
+        try:
+            (home / "unused-credentials-sync-state.json.corrupt").write_bytes(
+                state_path.read_bytes()
+            )
+        except OSError:
+            pass
     if not isinstance(state, dict):
         state = {}
     failed_models: dict[str, dict] = dict(state.get("failed_models") or {})

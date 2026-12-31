@@ -1834,8 +1834,10 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
-    # The same per-deployment families ``plan`` validates with: a blocked
-    # deployment counts only when its group has no live one.
+    # The same per-deployment families ``plan`` validates with. A blocked
+    # sibling still names a family the group serves: a live chat deployment
+    # beside a blocked video one is a mixed group, and verification must
+    # not certify it as a plain text route.
     families: dict[str, set[str]] = {}
     blocked_families: dict[str, set[str]] = {}
     deployment_kinds: dict[str, str] = {}
@@ -1850,7 +1852,7 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
         target = blocked_families if (item.get("model_info") or {}).get("blocked") else families
         target.setdefault(group, set()).add(kind)
     for group, kinds in blocked_families.items():
-        families.setdefault(group, kinds)
+        families.setdefault(group, set()).update(kinds)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.

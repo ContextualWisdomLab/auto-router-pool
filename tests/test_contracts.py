@@ -1078,6 +1078,37 @@ class ImageInputContractTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
         self.assertIn("input_unsupported:test-img-gen", reasons)
 
+    def test_scalar_input_modalities_is_vision_evidence(self):
+        """input_modalities: "image" (scalar) qualifies like the list form."""
+        row_data = {
+            "model_name": "test-scalar",
+            "model_info": {"id": "test-scalar", "mode": "chat",
+                           "input_modalities": "image"},
+        }
+        inventory = contracts.inventory([row_data])
+        reasons = contracts.verdict(
+            contracts.text(vision=True, input="image"),
+            inventory["test-scalar"],
+        )
+        self.assertEqual(reasons, [])
+
+    def test_bare_image_parameter_beside_image_generation_is_not_vision(self):
+        """supported_parameters image on a chat+image-generation deployment
+        names the generation input, so input stays unknown."""
+        from auto_router_pool.capabilities import CHAT, IMAGES
+
+        row_data = {
+            "model_name": "test-mixed",
+            "model_info": {"id": "test-mixed", "mode": "chat",
+                           "supported_endpoints": [CHAT, IMAGES],
+                           "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        reasons = contracts.verdict(
+            contracts.text(input="image"), inventory["test-mixed"]
+        )
+        self.assertIn("input_unknown:test-mixed", reasons)
+
 
 if __name__ == "__main__":
     unittest.main()
