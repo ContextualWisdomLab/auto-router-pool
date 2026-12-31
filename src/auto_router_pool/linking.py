@@ -84,7 +84,7 @@ CONSTRUCTS = {
     # Each maps directly to an existing construct; none introduces a new
     # dimension or merges existing ones.
     "spof-bench": "agentic",
-    "longbench-v2": "reasoning",
+    "longbench-v2": "longbench-v2",
     "multi-challenge": "instruction",
     "ifeval": "instruction",
     "mmlu-pro": "knowledge",
