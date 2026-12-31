@@ -103,22 +103,27 @@ class PinnedReferenceTest(unittest.TestCase):
     """Tests for the pinned reference population and task distributions."""
 
     def test_pinned_reference_extracts_values(self):
-        payload = {"reference_population": {"values": [1.0, 2.0, 3.0]}}
-        self.assertEqual(linking.pinned_reference(payload), [1.0, 2.0, 3.0])
+        # Distribution must have at least 5 values (len(cleaned) >= 5 check)
+        payload = {"reference_population": {"values": [1.0, 2.0, 3.0, 4.0, 5.0]}}
+        self.assertEqual(linking.pinned_reference(payload), [1.0, 2.0, 3.0, 4.0, 5.0])
 
     def test_missing_reference_returns_none(self):
         self.assertIsNone(linking.pinned_reference({}))
         self.assertIsNone(linking.pinned_reference({"reference_population": {}}))
 
     def test_pinned_task_distributions_extracts(self):
+        # Each distribution must have at least 5 values
         payload = {
             "reference_population": {
-                "task_distributions": {"coding": [1.0, 2.0], "agentic": [3.0, 4.0]}
+                "task_distributions": {
+                    "coding": [1.0, 2.0, 3.0, 4.0, 5.0],
+                    "agentic": [3.0, 4.0, 5.0, 6.0, 7.0]
+                }
             }
         }
         dists = linking.pinned_task_distributions(payload)
-        self.assertEqual(dists["coding"], [1.0, 2.0])
-        self.assertEqual(dists["agentic"], [3.0, 4.0])
+        self.assertEqual(dists["coding"], [1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(dists["agentic"], [3.0, 4.0, 5.0, 6.0, 7.0])
 
     def test_malformed_distribution_returns_none(self):
         payload = {"reference_population": {"task_distributions": {"coding": "not a list"}}}
