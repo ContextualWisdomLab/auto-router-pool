@@ -2313,7 +2313,7 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
         "classification_examples": "\n".join(
             examples[tier] for tier in published if tier in examples
         ),
-        # ADR 0039: the decision model receives the full instructions — input
+        # ADR 0041: the decision model receives the full instructions — input
         # signals, each published tier's own definition, output format and the
         # catch-all — not a one-pass "which tier" question.
         "classification_prompt": classifier_instructions(
@@ -2947,7 +2947,7 @@ def subdivide_tiers(tier_map: dict, ladders: dict, dimensions=None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Decision-model instructions (ADR 0039)
+# Decision-model instructions (ADR 0041)
 # ---------------------------------------------------------------------------
 
 _SIGNALS = (
@@ -2966,7 +2966,7 @@ _OUTPUT_FORMAT = (
     "새 이름을 덧붙이지 않습니다. 게시된 tier 목록에 없는 이름은 오답입니다."
 )
 
-# Selection rules the classifier prompt carried before ADR 0039 (its 결정 4
+# Selection rules the classifier prompt carried before ADR 0041 (its 결정 4
 # keeps them): quality first, no cost-only downgrade, and confirmed-result
 # extraction stays light even after a hard previous turn.
 _SELECTION_RULES = (
@@ -2976,11 +2976,11 @@ _SELECTION_RULES = (
     "표시된 tier를 고릅니다."
 )
 
-# ADR 0039 결정 4의 경계 사례. Each sentence names tiers it needs; a sentence is
+# ADR 0041 결정 4의 경계 사례. Each sentence names tiers it needs; a sentence is
 # emitted only when every tier it names is published.
 _BOUNDARY_CASES = (
-    (T_CODE, "완료 조건이 코드 도구 없이 끝나는 단순 작업은 CODE가 아닙니다."),
-    (T_OPS, "미확정 기술 선택·구조 변경은 OPS로 올립니다."),
+    (T_CODE, "완료 조건이 코드 도구 없이 끝나는 단순 작업은 T_CODE가 아닙니다."),
+    (T_OPS, "미확정 기술 선택·구조 변경은 T_OPS로 올립니다."),
     (FRONTIER, "출시 범위 판단은 FRONTIER입니다."),
 )
 

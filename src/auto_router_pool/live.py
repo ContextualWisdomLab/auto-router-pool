@@ -19,7 +19,7 @@ Measured evidence is not enough on its own. A group whose recent successful
 traffic shows the reasoning-runaway shape -- output consumed entirely by
 reasoning, or piling up exactly on a completion cap -- is disqualified as
 the chat resort and as a non-member chat hop however strong its constructs
-are (ADR 0039). The caller supplies per-group SpendLogs counts; no counts
+are (ADR 0041). The caller supplies per-group SpendLogs counts; no counts
 supplied qualifies nobody, the same fail-closed shape as ``measured``.
 """
 from __future__ import annotations

@@ -128,11 +128,13 @@ class HistoryTest(unittest.TestCase):
                 "types": {esc.FailureType.QUALITY_MISS: 2,
                           esc.FailureType.HTTP_429: 1},
                 "tier": tiers.T_CHAT,
+                "successes": 0,
             },
         }
         inputs = esc.solve_inputs(history, resolution_step=1.5)
         # Two quality misses raise the tier's floor by two measured steps.
         self.assertEqual(inputs["floor_bumps"][tiers.T_CHAT], 2)
+        # Cost multiplier is applied only when there is success evidence.
         self.assertIn("m1@high", inputs["cost_multipliers"])
         # A 429-only history is never excluded and never reported unmeasured.
         only_429 = esc.solve_inputs({
