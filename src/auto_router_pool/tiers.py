@@ -525,7 +525,7 @@ _PROMPT_ESCALATION = (
 )
 
 
-def classifier_prompt(published, fallback: str | None = None) -> str:
+def classifier_prompt(published, fallback: str | None = None, failed: str | None = None) -> str:
     """Classifier instructions that name only the tiers in ``published``.
 
     The decision order is the one the taxonomy was written for: vision first,
@@ -534,7 +534,18 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     to the nearest published one: complex code falls back to the code tier, and
     the hardest text falls back to the strongest text tier still published. The
     catch-all is named only when it is a published tier.
+
+    If ``failed`` is given, the escalation clause is only included when there
+    is a higher published tier to promote to (i.e. ``escalation_path`` returns
+    non-empty).  When ``failed`` is omitted the clause is kept for backward
+    compatibility.
     """
+    if failed is not None:
+        from .tiers import escalation_path
+        if not escalation_path(published, failed):
+            _PROMPT_ESCALATION = ""
+    present = set(published)
+    steps = []
     present = set(published)
     steps = []
     if T_VISION in present:
