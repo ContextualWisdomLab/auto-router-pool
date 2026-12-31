@@ -149,7 +149,20 @@ class RecoveryTest(unittest.TestCase):
                 "d": float(level + rng.normal(scale=0.3)),
             })
         fit = fm.fit_factor_model(rows, {"g": list("abcd")}, missing_mechanism="MCAR")
-        self.assertIn("contradicted", fit.missing_mechanism_basis)
+        self.assertEqual(fit.missing_mechanism, "MCAR")
+        self.assertTrue(fit.missing_mechanism_basis.startswith(
+            "declared MCAR, but missingness is associated with observed "
+            "values"))
+        self.assertIn("declaration contradicted by the data",
+                      fit.missing_mechanism_basis)
+        evidence = fm.missing_mechanism_evidence(
+            np.array([[np.nan if row[k] is None else row[k]
+                       for k in "abcd"] for row in rows]), list("abcd"))
+        self.assertIn("c", evidence)
+        self.assertLess(evidence["c"]["p"], 0.05)
+        self.assertLess(evidence["c"]["mean_when_missing"],
+                        evidence["c"]["mean_when_observed"])
+        self.assertGreater(evidence["c"]["missing_rows"], 50)
 
     def test_nested_lrt(self):
         rows = reference_rows()
@@ -195,7 +208,7 @@ class CtcM1Test(unittest.TestCase):
         for trait in traits:
             indicators[f"{trait}_aa"] = (trait, "aa")
             indicators[f"{trait}_ext"] = (trait, "ext")
-        spec = fm.ctc_m1_spec(indicators, reference_method="aa")
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa", rows=rows)
         self.assertTrue(spec.identified)
         fit = fm.fit_factor_model(
             rows, spec.model, cross_loadings=spec.cross_loadings,
@@ -235,7 +248,8 @@ class CtcShadowInputTest(unittest.TestCase):
             f"{t}__{m}": (t, "aa" if m == "aa" else "other")
             for t in traits for m in ("aa", "other")
         }
-        spec = fm.ctc_m1_spec(indicators, reference_method="aa")
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa", rows=rows)
+        self.assertTrue(spec.identified)
         record = fm.shadow_record(
             rows, [str(i) for i in range(n)],
             {"trait_only": {t: [f"{t}__aa", f"{t}__other"] for t in traits},
@@ -350,7 +364,7 @@ class CtcReferenceFixtureTest(unittest.TestCase):
             f"{t}_{m}": (t, "aa" if m == "aa" else "other")
             for t in traits for m in ("aa", "other")
         }
-        spec = fm.ctc_m1_spec(indicators, reference_method="aa")
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa", rows=cls.rows)
         cls.trait_only = fm.fit_factor_model(
             cls.rows, {t: [f"{t}_aa", f"{t}_other"] for t in traits})
         cls.ctc = fm.fit_factor_model(
@@ -389,14 +403,155 @@ class CtcReferenceFixtureTest(unittest.TestCase):
         # module parameterises log residual variance, so that optimum sits
         # on the boundary and the Vuong z differs in magnitude.  Sign,
         # verdict, and interval location must still agree with nonnest2.
+        # Measured diffs on this fixture: |z| 0.459, CI ends 10.65/8.75.
+        self.assertLess(comparison.vuong_z, 0)
+        self.assertLess(self.fixture["vuong"]["z"], 0)
         self.assertAlmostEqual(
-            comparison.vuong_z, self.fixture["vuong"]["z"], delta=0.5)
+            comparison.vuong_z, self.fixture["vuong"]["z"], delta=0.48)
         self.assertEqual(comparison.verdict, "model B fits better")
         lo, hi = self.fixture["icci"]["aic_difference_ci95"]
+        self.assertGreater(lo, 0)
+        self.assertGreater(comparison.aic_difference_ci95[0], 0)
         self.assertAlmostEqual(
-            comparison.aic_difference_ci95[0], lo, delta=12.0)
+            comparison.aic_difference_ci95[0], lo, delta=11.0)
         self.assertAlmostEqual(
-            comparison.aic_difference_ci95[1], hi, delta=12.0)
+            comparison.aic_difference_ci95[1], hi, delta=11.0)
+
+
+class GraphifyFactorFindingsTest(unittest.TestCase):
+    def _indicators(self):
+        return {f"{t}_{m}": (t, m)
+                for t in ("code", "science", "reasoning")
+                for m in ("aa", "ext")}
+
+    def test_ctc_without_coobserved_rows_not_identified(self):
+        indicators = self._indicators()
+        rows = []
+        for i in range(20):
+            row = {name: None for name in indicators}
+            method = "aa" if i % 2 == 0 else "ext"
+            for name, (_, m) in indicators.items():
+                if m == method:
+                    row[name] = float(i)
+            rows.append(row)
+        spec = fm.ctc_m1_spec(indicators, reference_method="aa", rows=rows)
+        self.assertFalse(spec.identified)
+        self.assertIn("no row observes both", spec.identification_note)
+        unchecked = fm.ctc_m1_spec(indicators, reference_method="aa")
+        self.assertFalse(unchecked.identified)
+        self.assertIn("co-observation not checked",
+                      unchecked.identification_note)
+
+    def test_shadow_record_accepts_ctc_m1_spec_and_method_loading_not_fixed(self):
+        rng = np.random.default_rng(2)
+        n = 300
+        traits = {t: rng.normal(size=n)
+                  for t in ("code", "science", "reasoning")}
+        method = rng.normal(size=n)
+        rows = []
+        for i in range(n):
+            row = {}
+            for trait, values in traits.items():
+                row[f"{trait}_aa"] = float(values[i] + rng.normal(scale=0.4))
+                row[f"{trait}_ext"] = float(
+                    0.9 * values[i] + 0.5 * method[i]
+                    + rng.normal(scale=0.4))
+            rows.append(row)
+        spec = fm.ctc_m1_spec(self._indicators(), reference_method="aa",
+                              rows=rows)
+        record = fm.shadow_record(rows, [str(i) for i in range(n)],
+                                  {"ctc_m1": spec})
+        coefficients = record["models"]["ctc_m1"]["coefficients"]
+        method_coefs = [c for c in coefficients
+                        if c["factor"] == "method:ext"]
+        self.assertEqual(len(method_coefs), 3)
+        for coef in method_coefs:
+            self.assertIsNone(coef["fixed"])
+        self.assertNotIn("cross-loading (method factor)",
+                         record["apa_tables"]["ctc_m1"])
+        # Cross standardized loading uses the same model-implied SD as the
+        # primary row: loading / standardized is identical for both rows.
+        by_indicator = {}
+        for coef in coefficients:
+            by_indicator.setdefault(coef["indicator"], []).append(coef)
+        for pair in by_indicator.values():
+            if len(pair) == 2 and all(
+                    c["standardized_loading"] for c in pair):
+                sds = [c["loading"] / c["standardized_loading"]
+                       for c in pair]
+                self.assertAlmostEqual(sds[0], sds[1], delta=1e-9)
+
+    def test_single_indicator_tli_undefined_not_division_by_zero(self):
+        rng = np.random.default_rng(1)
+        fit = fm.fit_factor_model(
+            [{"a": float(x)} for x in rng.normal(size=50)], {"g": ["a"]})
+        self.assertEqual(fit.fit.baseline_df, 0)
+        self.assertIsNone(fit.fit.tli)
+
+
+class CliShadowRecordTest(unittest.TestCase):
+    def _population(self, prefix="model"):
+        import random
+        rng = random.Random(4)
+        from auto_router_pool import cli
+        population = {}
+        for i in range(40):
+            population[f"{prefix}-{i}"] = {"max": {"tasks": {
+                field: 50 + rng.gauss(0, 10)
+                for field in cli.TASK_DIMENSIONS.values()}}}
+        return population
+
+    def test_missing_secondary_benchmark_keeps_base_record_and_labels_digest(self):
+        import tempfile
+        from auto_router_pool import cli
+        with tempfile.TemporaryDirectory() as home:
+            first = cli.record_factor_model_shadow(
+                self._population(), home)
+            self.assertEqual(first["recorded"], 1)
+            record = json.loads(
+                Path(home, fm.SHADOW_FILENAME).read_text().splitlines()[-1])
+            self.assertIn("general", record["models"])
+            self.assertEqual(record["ctc_m1"]["skipped"],
+                             "ctc_esem_unavailable")
+            again = cli.record_factor_model_shadow(
+                self._population(), home)
+            self.assertEqual(again.get("skipped"), "input_unchanged")
+            renamed = cli.record_factor_model_shadow(
+                self._population(prefix="renamed"), home)
+            self.assertEqual(renamed["recorded"], 1)
+
+    def test_external_slug_matches_population_slug(self):
+        import tempfile
+        from scipy.stats import norm
+        from auto_router_pool import cli, linking
+        population = {}
+        fields = list(cli.TASK_DIMENSIONS.values()) + [
+            field for field, _, _, _ in cli.CTC_BENCHMARKS]
+        for i in range(15):
+            population[f"Model.{i}"] = {"max": {"tasks": {
+                f: float(50 + i) for f in fields}}}
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, linking.EVIDENCE_FILENAME).write_text(json.dumps({
+                "boards": {"board-a": [float(v) for v in range(10, 100, 5)]},
+                "entries": [{"model": "model-0", "benchmark": "hle",
+                             "score": 80, "board_ref": "board-a"}]}))
+            rows, labels, diagnostics = cli._ctc_shadow_input(
+                population, home, norm)
+        self.assertEqual(diagnostics["overlap_models"], 1)
+        self.assertFalse(any(label.endswith("|external") for label in labels))
+
+    def test_last_line_bytes_reads_only_tail(self):
+        import tempfile
+        from auto_router_pool import cli
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home, "shadow.jsonl")
+            path.write_bytes(b"old\n" * 5000 + b'{"last": 1}\n')
+            self.assertEqual(cli._last_line_bytes(path), b'{"last": 1}')
+            path.write_bytes(b"only line no newline")
+            self.assertEqual(cli._last_line_bytes(path),
+                             b"only line no newline")
+            path.write_bytes(b"")
+            self.assertEqual(cli._last_line_bytes(path), b"")
 
 
 class EidReparameterizationTest(unittest.TestCase):

@@ -1263,6 +1263,58 @@ ESEM_RESIDUAL_RATIONALE = {
 }
 
 
+def _model_slug(name) -> str:
+    """One normalisation for population and external model names alike."""
+    return str(name).replace(".", "-").lower()
+
+
+def _percentile_normal_score(value, observed_sorted, norm) -> float:
+    """Midrank percentile of value in observed, as a clipped normal score."""
+    below = sum(1 for other in observed_sorted if other < value)
+    equal = sum(1 for other in observed_sorted if other == value)
+    percentile = (below + 0.5 * equal) / len(observed_sorted)
+    return float(norm.ppf(min(max(percentile, 0.001), 0.999)))
+
+
+def _link_normal_scores(rows, raw_rows, keys, norm) -> None:
+    """Equipercentile-link each key's raw scores to normal scores in place.
+
+    A key observed fewer than ten times is nulled rather than linked on a
+    handful of points.
+    """
+    for key in keys:
+        observed = sorted(r[key] for r in raw_rows if r[key] is not None)
+        if len(observed) < 10:
+            for row in rows:
+                row[key] = None
+            continue
+        for row in rows:
+            if row[key] is not None:
+                row[key] = _percentile_normal_score(row[key], observed, norm)
+
+
+def _last_line_bytes(path) -> bytes:
+    """Last line of a file, read backwards from the end in chunks.
+
+    The shadow file grows every tick; reading it whole to compare one
+    digest makes each tick cost the file's whole history.
+    """
+    with Path(path).open("rb") as handle:
+        handle.seek(0, 2)
+        position = handle.tell()
+        chunks = []
+        while position > 0:
+            step = min(65536, position)
+            position -= step
+            handle.seek(position)
+            chunks.append(handle.read(step))
+            joined = b"".join(reversed(chunks)).rstrip(b"\r\n")
+            if b"\n" in joined:
+                return joined.splitlines()[-1]
+        joined = b"".join(reversed(chunks)).rstrip(b"\r\n")
+        return joined.splitlines()[-1] if joined else b""
+
+
 def _ctc_shadow_input(population, home, norm):
     """Trait-by-method rows for the CTC(M-1) shadow model.
 
@@ -1294,20 +1346,7 @@ def _ctc_shadow_input(population, home, norm):
                 raw_rows.append(row)
                 labels.append(f"{name}|{effort}")
     rows = [dict(row) for row in raw_rows]
-    for key in CTC_INDICATORS:
-        observed = sorted(r[key] for r in raw_rows if r[key] is not None)
-        if len(observed) < 10:
-            for row in rows:
-                row[key] = None
-            continue
-        for row in rows:
-            value = row[key]
-            if value is None:
-                continue
-            below = sum(1 for other in observed if other < value)
-            equal = sum(1 for other in observed if other == value)
-            percentile = (below + 0.5 * equal) / len(observed)
-            row[key] = float(norm.ppf(min(max(percentile, 0.001), 0.999)))
+    _link_normal_scores(rows, raw_rows, CTC_INDICATORS, norm)
     diagnostics = {"external_entries": 0, "external_models": 0,
                    "overlap_models": 0, "external_file_present": False}
     evidence_path = Path(home) / linking.EVIDENCE_FILENAME
@@ -1325,24 +1364,21 @@ def _ctc_shadow_input(population, home, norm):
                 if target is None or len(board) < 5 or not isinstance(
                         score, (int, float)):
                     continue
-                below = sum(1 for other in board if other < score)
-                equal = sum(1 for other in board if other == score)
-                percentile = (below + 0.5 * equal) / len(board)
-                external.setdefault(str(entry.get("model")), {}).setdefault(
+                external.setdefault(
+                    _model_slug(entry.get("model")), {}).setdefault(
                     target[1],
-                    float(norm.ppf(min(max(percentile, 0.001), 0.999))))
+                    _percentile_normal_score(score, board, norm))
                 diagnostics["external_entries"] += 1
             diagnostics["external_file_present"] = True
         except Exception:  # noqa: BLE001 - shadow evidence, never blocks
             external = {}
     diagnostics["external_models"] = len(external)
-    population_models = {label.split("|")[0] for label in labels}
-    for model, values in sorted(external.items()):
-        slug = model.replace(".", "-").lower()
+    population_models = {_model_slug(label.split("|")[0]) for label in labels}
+    for slug, values in sorted(external.items()):
         if slug in population_models:
             diagnostics["overlap_models"] += 1
             for label, row in zip(labels, rows):
-                if label.split("|")[0] == slug:
+                if _model_slug(label.split("|")[0]) == slug:
                     for key, value in values.items():
                         if key in row and row.get(key) is None:
                             row[key] = value
@@ -1432,23 +1468,9 @@ def record_factor_model_shadow(population, home) -> dict:
         return {"recorded": 0, "error": "too_few_rungs", "rows": len(raw_rows)}
     # Equipercentile link each dimension to normal scores by midrank.
     rows = [dict(row) for row in raw_rows]
-    for dimension in dimensions:
-        indicator = DIMENSION_INDICATORS[dimension]
-        observed = sorted(
-            row[indicator] for row in raw_rows if row[indicator] is not None)
-        if len(observed) < 10:
-            for row in rows:
-                row[indicator] = None
-            continue
-        for row in rows:
-            value = row[indicator]
-            if value is None:
-                continue
-            below = sum(1 for other in observed if other < value)
-            equal = sum(1 for other in observed if other == value)
-            percentile = (below + 0.5 * equal) / len(observed)
-            row[indicator] = float(
-                _norm.ppf(min(max(percentile, 0.001), 0.999)))
+    _link_normal_scores(
+        rows, raw_rows,
+        [DIMENSION_INDICATORS[dimension] for dimension in dimensions], _norm)
     usable = [
         DIMENSION_INDICATORS[dimension] for dimension in dimensions
         if sum(row[DIMENSION_INDICATORS[dimension]] is not None
@@ -1463,14 +1485,17 @@ def record_factor_model_shadow(population, home) -> dict:
     # The record version is part of the digest: a fitting-code change must
     # refit even when the input rows are unchanged, or a corrected fit
     # never replaces a record written by the old code.
+    # Labels are part of the digest: renaming a model changes the recorded
+    # factor scores' keys even when every score is unchanged.
     digest = _hashlib.sha256(
-        _json.dumps([rows, ctc_rows, naming, FACTOR_SHADOW_RECORD_VERSION],
+        _json.dumps([rows, labels, ctc_rows, ctc_labels, naming,
+                     FACTOR_SHADOW_RECORD_VERSION],
                     sort_keys=True).encode()
     ).hexdigest()
     path = Path(home) / factor_model.SHADOW_FILENAME
     if path.exists():
         try:
-            last = path.read_bytes().rstrip().splitlines()[-1]
+            last = _last_line_bytes(path)
             if _json.loads(last).get("input_sha256") == digest:
                 return {"recorded": 0, "skipped": "input_unchanged", "rows": len(rows)}
         except Exception:  # noqa: BLE001 - a torn last line refits, never blocks
@@ -1492,117 +1517,125 @@ def record_factor_model_shadow(population, home) -> dict:
             DIMENSION_INDICATORS[d]: d for d in dimensions},
         "ctc_indicators": naming,
     }
-    # CTC(M-1): task types crossed with benchmark types.  The reference
-    # benchmark per task type defines the task-type factor; every other
-    # benchmark indicator cross-loads on the benchmark-type method factor,
-    # whose loadings are the benchmark-type effect separated from the
-    # task-type effect.  A method is a procedure bundle (task format,
-    # scoring, harness, reporter), not only an explicit source.
-    indicators = {
-        entry["indicator"]: (entry["task_type"], entry["method"])
-        for entry in naming
-    }
-    spec = factor_model.ctc_m1_spec(
-        indicators, reference_method="reference_benchmark")
-    by_task_type = {}
-    for entry in naming:
-        by_task_type.setdefault(entry["task_type"], []).append(
-            entry["indicator"])
-    esem_target = {
-        entry["indicator"]: entry["task_type"] for entry in naming}
-    ctc_models = {
-        "trait_only": by_task_type,
-        "ctc_m1": {
-            "model": spec.model,
-            "cross_loadings": spec.cross_loadings,
-            "fixed_correlations": spec.fixed_correlations,
-        },
-        # ESEM: every indicator loads on every task-type factor, target
-        # rotation drives non-target loadings toward zero, factor
-        # correlations are free, and declared indicator pairs carry
-        # residual correlations (correlated uniquenesses).  Same rows as
-        # CTC(M-1), so the Vuong comparison is on identical observations.
-        "esem_target_residual": {
-            "esem_target": esem_target,
-            "factors": list(spec.traits),
-            "residual_correlations": list(ESEM_RESIDUAL_PAIRS),
-        },
-    }
-    ctc_record = factor_model.shadow_record(ctc_rows, ctc_labels, ctc_models)
-    record["ctc_m1"] = {
-        "reference_method": spec.reference_method,
-        "traits": list(spec.traits),
-        "task_types": list(spec.traits),
-        "methods": list(spec.methods),
-        "identified": spec.identified,
-        "identification_note": spec.identification_note,
-        "rows": len(ctc_rows),
-        "diagnostics": ctc_diagnostics,
-        "indicator_naming": naming,
-        "effects": factor_model.separate_effects(
-            ctc_record["models"]["ctc_m1"], spec.traits),
-        "eid": factor_model.eid_ctc_m1_reparameterization(
-            ctc_record["models"]["ctc_m1"], indicators),
-        "eid_apa_table": factor_model.eid_apa_table(
-            factor_model.eid_ctc_m1_reparameterization(
+    # A missing secondary benchmark (an indicator never observed) skips
+    # the CTC/ESEM section only; the base shadow record is still kept.
+    try:
+        # CTC(M-1): task types crossed with benchmark types.  The reference
+        # benchmark per task type defines the task-type factor; every other
+        # benchmark indicator cross-loads on the benchmark-type method factor,
+        # whose loadings are the benchmark-type effect separated from the
+        # task-type effect.  A method is a procedure bundle (task format,
+        # scoring, harness, reporter), not only an explicit source.
+        indicators = {
+            entry["indicator"]: (entry["task_type"], entry["method"])
+            for entry in naming
+        }
+        spec = factor_model.ctc_m1_spec(
+            indicators, reference_method="reference_benchmark", rows=ctc_rows)
+        by_task_type = {}
+        for entry in naming:
+            by_task_type.setdefault(entry["task_type"], []).append(
+                entry["indicator"])
+        esem_target = {
+            entry["indicator"]: entry["task_type"] for entry in naming}
+        ctc_models = {
+            "trait_only": by_task_type,
+            "ctc_m1": {
+                "model": spec.model,
+                "cross_loadings": spec.cross_loadings,
+                "fixed_correlations": spec.fixed_correlations,
+            },
+            # ESEM: every indicator loads on every task-type factor, target
+            # rotation drives non-target loadings toward zero, factor
+            # correlations are free, and declared indicator pairs carry
+            # residual correlations (correlated uniquenesses).  Same rows as
+            # CTC(M-1), so the Vuong comparison is on identical observations.
+            "esem_target_residual": {
+                "esem_target": esem_target,
+                "factors": list(spec.traits),
+                "residual_correlations": list(ESEM_RESIDUAL_PAIRS),
+            },
+        }
+        ctc_record = factor_model.shadow_record(ctc_rows, ctc_labels, ctc_models)
+        record["ctc_m1"] = {
+            "reference_method": spec.reference_method,
+            "traits": list(spec.traits),
+            "task_types": list(spec.traits),
+            "methods": list(spec.methods),
+            "identified": spec.identified,
+            "identification_note": spec.identification_note,
+            "rows": len(ctc_rows),
+            "diagnostics": ctc_diagnostics,
+            "indicator_naming": naming,
+            "effects": factor_model.separate_effects(
+                ctc_record["models"]["ctc_m1"], spec.traits),
+            "eid": factor_model.eid_ctc_m1_reparameterization(
                 ctc_record["models"]["ctc_m1"], indicators),
-            title="CTC(M-1), Eid (2000) parameterization"),
-        "boundary": {
-            "residual_variance_below_1e_6": sorted({
-                coef["indicator"]
-                for coef in ctc_record["models"]["ctc_m1"]["coefficients"]
-                if coef["residual_variance"] < 1e-6}),
-            "factor_correlation_abs_above_0_99": sorted(
-                pair for pair, value in
-                ctc_record["models"]["ctc_m1"]["factor_correlations"].items()
-                if abs(value) > 0.99),
-        },
-        "models": ctc_record["models"],
-        "comparisons": ctc_record["comparisons"],
-        "apa_tables": ctc_record["apa_tables"],
-    }
-    esem_fit = ctc_record["models"]["esem_target_residual"]
-    record["esem"] = {
-        "target": esem_target,
-        "factors": list(spec.traits),
-        "residual_pairs": [list(pair) for pair in ESEM_RESIDUAL_PAIRS],
-        "residual_rationale": ESEM_RESIDUAL_RATIONALE,
-        "rows": len(ctc_rows),
-        "rotation": esem_fit["rotation"],
-        "factor_correlations": esem_fit["factor_correlations"],
-        "estimated_residual_correlations": (
-            esem_fit["estimated_residual_correlations"]),
-        "estimated_residual_correlation_ses": (
-            esem_fit["estimated_residual_correlation_ses"]),
-        "cross_loadings": {
-            coef["indicator"]: {
-                c["factor"]: c["standardized_loading"]
-                for c in esem_fit["coefficients"]
-                if c["indicator"] == coef["indicator"]
-            }
-            for coef in esem_fit["coefficients"]
-        },
-        "fit": esem_fit["fit"],
-        "comparison_vs_ctc_m1": ctc_record["comparisons"].get(
-            "ctc_m1 vs esem_target_residual"),
-        "apa_table": ctc_record["apa_tables"]["esem_target_residual"],
-        "converged": esem_fit["converged"],
-        "boundary": {
-            "residual_variance_below_1e_6": sorted({
-                coef["indicator"] for coef in esem_fit["coefficients"]
-                if coef["residual_variance"] < 1e-6}),
-            "residual_correlation_abs_above_0_99": sorted(
-                pair for pair, value in
-                esem_fit["estimated_residual_correlations"].items()
-                if abs(value) > 0.99),
-            "note": (
-                "boundary estimates mean the ESEM cross-loadings and "
-                "residual correlations are empirically weakly identified "
-                "on these rows; coefficients are shadow evidence, not "
-                "an allocation input"),
-        },
-        "shadow_only": True,
-    }
+            "eid_apa_table": factor_model.eid_apa_table(
+                factor_model.eid_ctc_m1_reparameterization(
+                    ctc_record["models"]["ctc_m1"], indicators),
+                title="CTC(M-1), Eid (2000) parameterization"),
+            "boundary": {
+                "residual_variance_below_1e_6": sorted({
+                    coef["indicator"]
+                    for coef in ctc_record["models"]["ctc_m1"]["coefficients"]
+                    if coef["residual_variance"] < 1e-6}),
+                "factor_correlation_abs_above_0_99": sorted(
+                    pair for pair, value in
+                    ctc_record["models"]["ctc_m1"]["factor_correlations"].items()
+                    if abs(value) > 0.99),
+            },
+            "models": ctc_record["models"],
+            "comparisons": ctc_record["comparisons"],
+            "apa_tables": ctc_record["apa_tables"],
+        }
+        esem_fit = ctc_record["models"]["esem_target_residual"]
+        record["esem"] = {
+            "target": esem_target,
+            "factors": list(spec.traits),
+            "residual_pairs": [list(pair) for pair in ESEM_RESIDUAL_PAIRS],
+            "residual_rationale": ESEM_RESIDUAL_RATIONALE,
+            "rows": len(ctc_rows),
+            "rotation": esem_fit["rotation"],
+            "factor_correlations": esem_fit["factor_correlations"],
+            "estimated_residual_correlations": (
+                esem_fit["estimated_residual_correlations"]),
+            "estimated_residual_correlation_ses": (
+                esem_fit["estimated_residual_correlation_ses"]),
+            "cross_loadings": {
+                coef["indicator"]: {
+                    c["factor"]: c["standardized_loading"]
+                    for c in esem_fit["coefficients"]
+                    if c["indicator"] == coef["indicator"]
+                }
+                for coef in esem_fit["coefficients"]
+            },
+            "fit": esem_fit["fit"],
+            "comparison_vs_ctc_m1": ctc_record["comparisons"].get(
+                "ctc_m1 vs esem_target_residual"),
+            "apa_table": ctc_record["apa_tables"]["esem_target_residual"],
+            "converged": esem_fit["converged"],
+            "boundary": {
+                "residual_variance_below_1e_6": sorted({
+                    coef["indicator"] for coef in esem_fit["coefficients"]
+                    if coef["residual_variance"] < 1e-6}),
+                "residual_correlation_abs_above_0_99": sorted(
+                    pair for pair, value in
+                    esem_fit["estimated_residual_correlations"].items()
+                    if abs(value) > 0.99),
+                "note": (
+                    "boundary estimates mean the ESEM cross-loadings and "
+                    "residual correlations are empirically weakly identified "
+                    "on these rows; coefficients are shadow evidence, not "
+                    "an allocation input"),
+            },
+            "shadow_only": True,
+        }
+    except Exception as exc:  # noqa: BLE001 - shadow evidence, never blocks
+        skipped = {"skipped": "ctc_esem_unavailable",
+                   "error": f"{type(exc).__name__}:{exc}"}
+        record["ctc_m1"] = skipped
+        record["esem"] = dict(skipped)
     result = factor_model.append_shadow_record(Path(home), record)
     result["comparisons"] = {
         name: comparison["verdict"]
