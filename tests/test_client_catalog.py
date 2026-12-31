@@ -48,7 +48,7 @@ sys.stdout.write(comment + json.dumps(data, indent=2) + "\\n")
 def models():
     info = {"data": [{"id": "auto"}, {"id": "new"},
                      {"id": "image", "mode": "image_generation"}]}
-    return cc.metadata_models(info, {})
+    return cc.metadata_models(info, {}, routers={"auto"})
 
 
 class MetadataModelsTest(unittest.TestCase):
@@ -60,6 +60,14 @@ class MetadataModelsTest(unittest.TestCase):
         self.assertEqual(found["auto"]["output"], 128000)
         self.assertIsNone(found["auto"]["input_price"])
         self.assertNotIn("API", cc.description("auto", found["auto"]))
+
+    def test_router_handling_follows_registry_evidence_not_the_name(self):
+        found = cc.metadata_models(
+            {"data": [{"id": "auto"}, {"id": "renamed-router"}]}, {},
+            routers={"renamed-router"})
+        self.assertIsNone(found["auto"]["context"])
+        self.assertEqual(found["renamed-router"]["context"], 500000)
+        self.assertEqual(found["renamed-router"]["output"], 128000)
 
     def test_empty_catalogue_fails_closed(self):
         with self.assertRaises(ValueError):

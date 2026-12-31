@@ -1911,6 +1911,27 @@ class UnusedCredentialsTest(unittest.TestCase):
             self.assertEqual(saved["failed_credentials"], {})
             self.assertEqual(saved["pending_cleanup"], {})
 
+    def test_legacy_encoded_sync_state_keeps_pending_cleanup(self):
+        # A state file written under a non-UTF-8 locale still carries
+        # pending_cleanup obligations; decoding must not drop them.
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            state_path = home / "unused-credentials-sync-state.json"
+            payload = json.dumps({
+                "failed_models": {"cred::model": {"reason": "실패", "ts": 9999999999}},
+                "failed_credentials": {},
+                "pending_cleanup": {"dep-1": {"credential": "cred"}},
+            }, ensure_ascii=False)
+            state_path.write_bytes(payload.encode("cp949"))
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"credentials": []})
+            client.post = mock.Mock(return_value={})
+            report = extra.sync_unused_credentials(
+                client, home, [], apply=True, discover=lambda _: [],
+            )
+            self.assertEqual(report["pending_cleanup"], {})
+            client.post.assert_called_with("/model/delete", {"id": "dep-1"})
+
     def test_unused_credential_selection_derives_targets_from_the_registry(self):
         creds = [
             {"credential_name": "Nvidia Nim SUB", "credential_values": {"custom_llm_provider": "NVIDIA_NIM"}},
