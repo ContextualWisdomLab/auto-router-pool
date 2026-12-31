@@ -1510,10 +1510,15 @@ def roles(ladders: dict, previous: dict | None = None,
         spec = dict(goal_specs[role])
         spec.update(changes)
         # Reconstructing the Goal keeps its derived bans consistent with the
-        # floors and tool/reasoning requirements that are still active.
+        # floors and tool/reasoning requirements that are still active. An
+        # explicit ``banned`` change is the selection-bar relaxation itself:
+        # recomputing it from ``base_bans`` would silently undo the lift and
+        # retry the identical infeasible program (2026-12-31: every tick
+        # reported ``selection_bar`` attempted while no ban ever moved).
+        base = changes["banned"] if "banned" in changes else base_bans[role]
         spec["banned"] = [
-            base or any(dimension not in _scores(rung) for dimension in spec["floors"])
-            for base, (_, rung) in zip(base_bans[role], goals[role][0])
+            banned or any(dimension not in _scores(rung) for dimension in spec["floors"])
+            for banned, (_, rung) in zip(base, goals[role][0])
         ]
         goal_specs[role] = spec
         programs[role] = optimize.Goal(**spec)
@@ -1558,10 +1563,13 @@ def roles(ladders: dict, previous: dict | None = None,
                     break
             if picked is not None:
                 break
-    # Last, lift the selection bar (unproven capacity, unsupported effort)
-    # while keeping zero-success and unavailable models barred: choosing a
-    # model that cannot serve is not a feasible pool. This one is reported as
-    # ``selection_bar`` so the caller sees which guarantee was given up.
+    # Last, lift the selection bar (unproven capacity, unsupported effort,
+    # unmeasured quota) while keeping zero-success and unavailable models
+    # barred: choosing a model that cannot serve is not a feasible pool.
+    # An unmeasured quota (``None``) is an absence of evidence, so it is
+    # relaxable here and charged at the ungoverned multiplier; a measured
+    # zero remainder (infinite scarcity) stays barred. This one is reported
+    # as ``selection_bar`` so the caller sees which guarantee was given up.
     if picked is None:
         for role in ("budget", "runner_up", "primary", "premium"):
             if role not in goals:
@@ -1571,9 +1579,14 @@ def roles(ladders: dict, previous: dict | None = None,
                 or not rung.get("price_measured", True)
                 for name, rung in goals[role][0]
             ]
-            if programs[role].banned == safe_banned:
+            relaxed_quota = [
+                1.0 if value is None else value
+                for value in goal_specs[role].get("quota") or []
+            ]
+            if (programs[role].banned == safe_banned
+                    and relaxed_quota == list(goal_specs[role].get("quota") or [])):
                 continue
-            rebuild(role, banned=safe_banned)
+            rebuild(role, banned=safe_banned, quota=relaxed_quota)
             retry_with("selection_bar:%s" % role)
             if picked is not None:
                 break
