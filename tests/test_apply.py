@@ -69,6 +69,20 @@ class CustomRouterLabelTest(unittest.TestCase):
         )
         self.assertFalse(any(source == "stale" for source, _ in edges))
 
+    def test_cooling_source_keeps_its_fallback_edge(self):
+        # #276 negative test: the first vision group is cooling down
+        # (unavailable this tick). Its handoff to the next tier member is
+        # the fallback the image request needs; only an unavailable
+        # target may drop the edge.
+        custom = router("auto", 400000,
+                        {tiers.T_VISION: [("eye-a", "medium"),
+                                          ("eye-b", "medium")]}, "eye-a")
+        rows = [custom, model("eye-a", 400000), model("eye-b", 400000)]
+        edges = apply.tier_fallback_targets(rows, unavailable={"eye-a"})
+        self.assertIn(("eye-a", "eye-b"), edges)
+        edges = apply.tier_fallback_targets(rows, unavailable={"eye-b"})
+        self.assertNotIn(("eye-a", "eye-b"), edges)
+
 class ReadbackTest(unittest.TestCase):
     def test_absent_output_cap_fails_closed_before_patch(self):
         client = FakeClient([model("auto", 400000, tiers={"SIMPLE": ["small"]})])

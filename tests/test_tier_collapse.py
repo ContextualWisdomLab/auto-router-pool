@@ -10,7 +10,7 @@ of those causes shut. See ADR 0026.
 
 import unittest
 
-from auto_router_pool import assign, pool, quota, tiers
+from auto_router_pool import assign, cli, contracts, pool, quota, tiers
 
 
 def setUpModule():
@@ -137,6 +137,23 @@ class FreeQuotaScarcityTest(unittest.TestCase):
             {}, governed=set(), free={"free-weak"},
         )
         self.assertIsNone(scarcity["free-weak"])
+
+    def test_free_group_without_rpm_ceiling_paces_at_one(self):
+        # #276: subscription quota exhausted, so no measured scarcity
+        # existed to inherit, and the free groups that still answered
+        # declared no RPM ceiling. Their scarcity stayed unmeasured, the
+        # classifier and default programs banned them, and every router
+        # was refused. Unbounded capacity cannot be exceeded by measured
+        # demand, so the multiplier is the sustainable pace.
+        rows = [{
+            "model_name": "free-weak",
+            "model_info": {"id": "free-1"},
+            "litellm_params": {},
+        }]
+        scarcity = cli.quota_scarcity(
+            rows, {}, {}, free={"free-weak"}, demand_rpm=60.0,
+        )
+        self.assertEqual(scarcity["free-weak"], 1.0)
 
 
 class ClassifierInstructionFloorTest(unittest.TestCase):
@@ -353,6 +370,40 @@ class PartialTierFillTest(unittest.TestCase):
             [model for model, _ in filled["auto"][tiers.T_CODE]],
             ["astra", "sol"],
         )
+
+    def test_vision_tier_fills_from_declared_vision_evidence(self):
+        # #276: the measured vision groups timed out on the chat probe,
+        # so the vision tier was missing and image requests had nowhere
+        # to fall back to. Declared image-input evidence with a live
+        # deployment fills the tier with two distinct groups.
+        def eye(name):
+            return {
+                "model_name": name,
+                "model_info": {
+                    "id": name + "-1", "mode": "chat",
+                    "supports_vision": True,
+                },
+            }
+
+        inventory = contracts.inventory([eye("eye-a"), eye("eye-b"), {
+            "model_name": "plain",
+            "model_info": {"id": "plain-1", "mode": "chat"},
+        }])
+        gaps = []
+        filled = tiers.fill_missing_tiers(
+            {"auto": {}}, self.assigned(),
+            unavailable={"eye-a", "eye-b"},
+            evidence=inventory, gaps=gaps,
+        )
+        self.assertEqual(
+            [model for model, _ in filled["auto"][tiers.T_VISION]],
+            ["eye-a", "eye-b"],
+        )
+        self.assertTrue(any(
+            item["tier"] == tiers.T_VISION
+            and item["relaxed"] == "vision_fallback_fill"
+            for item in gaps
+        ))
 
     def test_unavailable_role_model_is_not_used(self):
         filled = tiers.fill_missing_tiers(

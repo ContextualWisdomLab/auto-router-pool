@@ -969,8 +969,20 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
     if isinstance(demand_rpm, (int, float)) and demand_rpm > 0:
         for name in free or ():
             capacity = group_rpm_capacity(rows, name)
-            if capacity is not None and capacity > 0:
-                demand_ratios[name] = float(demand_rpm) / float(capacity)
+            if capacity is None:
+                # No declared RPM ceiling on any live deployment: measured
+                # demand cannot exceed an unbounded capacity, so the free
+                # quota paces at the sustainable multiplier instead of
+                # staying unmeasured. Leaving it unmeasured banned every
+                # free group exactly when subscription quota was exhausted
+                # and no measured scarcity existed to inherit (#276): the
+                # classifier and default programs then had no admissible
+                # candidate and every router was refused.
+                demand_ratios[name] = 1.0
+            elif capacity > 0:
+                demand_ratios[name] = max(
+                    1.0, float(demand_rpm) / float(capacity)
+                )
     return compile_scarcity(
         measured, governed_names, free=free, demand_ratios=demand_ratios
     )
