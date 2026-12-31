@@ -597,6 +597,20 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if refused is not None:
                 _refuse(refused, name, "no_text_tier")
             continue
+        # A router is not a configured model the gateway accepts as a tier
+        # member: one such member rejects the whole patch with HTTP 400 and
+        # rolls every router in the batch back (2026-12-31, the vision fill
+        # picked auto itself). Refuse this router here so the rest publish.
+        router_members = sorted({
+            model for entries in tier_map.values() for model, _effort in entries
+            if model in ROUTERS or str(
+                ((by_name.get(model) or {}).get("litellm_params") or {}).get("model") or ""
+            ).startswith("auto_router/")
+        })
+        if router_members:
+            if refused is not None:
+                _refuse(refused, name, "router_tier_member", members=router_members)
+            continue
         if not default:
             # The default slot has no admissible solution this run, so the live
             # value is retained -- but only while it still satisfies the hard
@@ -1194,6 +1208,24 @@ def _matches(row: dict, body: dict, change: dict) -> bool:
     return True
 
 
+def _error_detail(result) -> str:
+    """The gateway's own rejection reason, kept in the failure report.
+
+    Discarding ``error_body`` left two refresh ticks reporting only
+    ``error_400`` while the body named the rejected tier member.
+    """
+    body = result.get("error_body") if isinstance(result, dict) else None
+    if isinstance(body, dict):
+        error = body.get("error")
+        detail = (
+            error.get("message") if isinstance(error, dict) else error
+        ) or body.get("detail") or body.get("message")
+    else:
+        detail = body
+    text = " ".join(str(detail or "").split())
+    return f": {text[:500]}" if text else ""
+
+
 def _patch_ok(result) -> bool:
     """Treat transport and gateway error payloads as failed writes."""
     return not (isinstance(result, dict) and result.get("error_status") is not None)
@@ -1339,7 +1371,10 @@ def apply(client, changes: list[dict], recovery_receipt=None,
         else:
             if _patch_ok(result):
                 continue
-            reason = f"forward patch failed: patch failed for {change['model_name']}: error_{result['error_status']}"
+            reason = (
+                f"forward patch failed: patch failed for {change['model_name']}: "
+                f"error_{result['error_status']}{_error_detail(result)}"
+            )
         # A lost response is not proof that the in-flight write failed.
         failed = _rollback(client, changes[:index + 1], recovery=True,
                            delays=delays, sleep=sleep)

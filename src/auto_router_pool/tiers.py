@@ -2030,9 +2030,20 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
     for model in evidence:
         # Internal advisor groups (__advisor_*) are operator-pinned, not
         # tier members; the first live fill picked them alphabetically at
-        # unmeasured cost while their quota was exhausted (#276). A
-        # quota-banned group likewise cannot answer the fallback.
-        if model in have or model.startswith("__"):
+        # unmeasured cost while their quota was exhausted (#276). Routers
+        # declare vision too once supports_vision is published, and a fill
+        # that picked auto itself was rejected by the gateway with HTTP 400
+        # and rolled the whole write back; an operator-named router is
+        # still a router, identified by its auto_router/ route in the
+        # evidence inventory. Aliases repeat another group's deployment
+        # and are not distinct fallbacks. A quota-banned group likewise
+        # cannot answer the fallback.
+        if model in have or model.startswith("__") or model in ROUTERS:
+            continue
+        if model in set(aliases or ()):
+            continue
+        deployments = (evidence.get(model) or {}).get("deployments") or []
+        if any(item.get("router") for item in deployments):
             continue
         if quota_banned(model, quota):
             continue
