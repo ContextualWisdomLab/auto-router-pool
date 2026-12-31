@@ -67,6 +67,14 @@ CONSTRUCTS = {
     "lcr": "instruction",
     "mmmuPro": "science",
     "gdpval": "knowledge",
+    # New benchmarks added for the benchmark-evidence expansion. Their
+    # constructs are declared (load_external_evidence refuses undeclared
+    # benchmarks) but deliberately not mapped to CONSTRUCT_DIMENSIONS, so
+    # their linked evidence loads as record-only evidence and is never
+    # admitted to tier dimensions by attach_linked_dimensions.
+    "spof-bench": "spof-bench",
+    "longbench-v2": "longbench-v2",
+    "multi-challenge": "multi-challenge",
 }
 
 EVIDENCE_FILENAME = "auto-pool-benchmark-evidence.json"

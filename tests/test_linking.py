@@ -292,3 +292,68 @@ class FixedReferencePopulationTest(unittest.TestCase):
             "gpqa": [10 ** 400, 1.0, 2.0, 3.0, 4.0, 5.0]}
         self.assertIsNone(linking.pinned_task_distributions(payload))
         self.assertIsNone(linking.pinned_task_distributions({}))
+
+
+class NewBenchmarkEvidenceTest(unittest.TestCase):
+    def test_boards_not_merged_across_entries(self):
+        # Entries referencing different boards link against their own
+        # board distribution only; no score is carried across boards and
+        # no combined distribution is formed.
+        board_a = [float(i) for i in range(0, 101, 10)]
+        board_b = [float(i) * 2.0 for i in range(0, 101, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({
+                "boards": {"board-a": board_a, "board-b": board_b},
+                "entries": [
+                    {"model": "m1", "benchmark": "spof-bench", "score": 50,
+                     "reporter": "third_party", "source": "x",
+                     "board_ref": "board-a"},
+                    {"model": "m1", "benchmark": "longbench-v2", "score": 50,
+                     "reporter": "third_party", "source": "x",
+                     "board_ref": "board-b"},
+                ]}))
+            linked = linking.load_external_evidence(
+                path, [float(i) for i in range(0, 61, 6)])
+        entries = linked["m1"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["board_size"], len(board_a))
+        self.assertEqual(entries[1]["board_size"], len(board_b))
+        self.assertNotEqual(entries[0]["percentile"], entries[1]["percentile"])
+
+    def test_new_constructs_are_evidence_only(self):
+        # spof-bench, longbench-v2 and multi-challenge are declared
+        # constructs but are not mapped to CONSTRUCT_DIMENSIONS, so linked
+        # entries carry no tier dimension and attach_linked_dimensions
+        # admits no rung into the tier ladders.
+        board = [float(i) for i in range(0, 101, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({"entries": [
+                {"model": "m1", "benchmark": "spof-bench", "score": 50,
+                 "reporter": "third_party", "source": "x", "board": board},
+            ]}))
+            linked = linking.load_external_evidence(
+                path, [float(i) for i in range(0, 61, 6)])
+        self.assertIn("m1", linked)
+        self.assertEqual(linking.linked_dimensions(linked), {})
+        attached = linking.attach_linked_dimensions({}, linked, {"m1": (1.0, 2.0)})
+        self.assertEqual(attached, {})
+
+    def test_evidence_file_loads_new_boards(self):
+        path = (Path(__file__).resolve().parents[1]
+                / "docs" / "benchmark-evidence.json")
+        linked = linking.load_external_evidence(path, [1.0] * 10)
+        spof = [e for e in linked.get("qwen4-max", [])
+                if e["benchmark"] == "spof-bench"]
+        self.assertEqual(len(spof), 1)
+        self.assertEqual(spof[0]["score"], 386.3)
+        self.assertEqual(spof[0]["board_size"], 21)
+        longbench = [e for e in linked.get("qwen3.8-max-0902", [])
+                     if e["benchmark"] == "longbench-v2"]
+        self.assertEqual(len(longbench), 1)
+        self.assertEqual(longbench[0]["board_size"], 8)
+        multi = [e for e in linked.get("muse-spark-1.1", [])
+                 if e["benchmark"] == "multi-challenge"]
+        self.assertEqual(len(multi), 1)
+        self.assertEqual(multi[0]["board_size"], 90)
