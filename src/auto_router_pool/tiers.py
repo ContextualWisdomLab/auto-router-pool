@@ -546,12 +546,23 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
     If ``failed`` is given, the escalation clause is only included when there
     is a higher published tier to promote to (i.e. ``escalation_path`` returns
     non-empty).  When ``failed`` is omitted the clause is kept for backward
-    compatibility.
+    compatibility.  When ``failed`` is FRONTIER (the top text tier) and there
+    is nothing above it, a ``hold`` instruction is added instead of the
+    promotion clause.
     """
     if failed is not None:
         from .tiers import escalation_path
         if not escalation_path(published, failed):
-            escalation_clause = ""
+            if failed == FRONTIER:
+                escalation_clause = (
+                    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
+                    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 "
+                    "못했고 사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 "
+                    "조합을 다시 고르지 않습니다. 최상위 tier인 " + FRONTIER + " 에서도 실패하면 더 이상 "
+                    "승급하지 않고 그 tier를 유지합니다(재시도 상한 2회, 그 이후에는 최상위 tier)."
+                )
+            else:
+                escalation_clause = ""
         else:
             escalation_clause = _PROMPT_ESCALATION
     else:
