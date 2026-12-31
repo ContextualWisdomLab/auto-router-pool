@@ -113,6 +113,13 @@ class ScrapingAndPlaywrightPromptTest(unittest.TestCase):
         self.assertIn("AST 분석도 위 기준을 따로 충족할",
                       tiers.AUTO_DEFINITIONS[tiers.FRONTIER])
 
+    def test_tier_definitions_fit_gateway_limit(self):
+        # #276: the gateway rejects a complexity_router_config whose
+        # tier_definitions description exceeds 500 characters, so the
+        # whole auto write was refused and the old tiers stayed live.
+        for tier, description in tiers.AUTO_DEFINITIONS.items():
+            self.assertLessEqual(len(description), 500, tier)
+
     def test_prompt_names_scraping_only_with_a_code_tier(self):
         with_code = tiers.classifier_prompt(
             [tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE_LOW, tiers.T_CODE],
