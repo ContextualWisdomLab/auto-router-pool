@@ -499,7 +499,7 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
-def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None) -> list[float]:
+def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None, unavailable=()) -> list[float]:
     """Measured bill of the band a failed request on each candidate escalates to.
 
     The decision layer promotes a failed (model, effort) combination one
@@ -525,18 +525,29 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
         for other_index, (_, other) in enumerate(candidates):
             if other_index == index:
                 continue
+            # Fix 7: exclude banned/unavailable/unsupported candidates
+            if other in unavailable:
+                continue
             vector = _rung_vector(other, dimensions)
+            # Fix 2: exclude candidates where all dimensions equal the failed rung
+            if all(vector[d] == own[d] for d in dimensions):
+                continue
+            # Fix 1: only consider rungs that are priced AND available
+            if costs[other_index] is None:
+                continue
             if any(vector[d] < own[d] for d in dimensions):
                 continue
             if not any(
-                vector[d] >= own[d] + float(resolutions.get(d, 0.0))
+                vector[d] > own[d] + float(resolutions.get(d, 0.0))
                 for d in dimensions
             ):
                 continue
             if best is None or costs[other_index] < best:
                 best = costs[other_index]
         if best is None:
-            best = costs[index]  # top of the pool: retry stays on the rung
+            # Keep the failed rung's own bill when nothing measures above it;
+            # a rung with no measured price has no bill to charge.
+            best = costs[index] if costs[index] is not None else 0.0
         targets.append(best)
     return targets
 
@@ -1051,7 +1062,7 @@ def roles(ladders: dict, previous: dict | None = None,
             name: [
                 rung for rung in choices
                 if all(
-                    dim in rung.get("dims", {}) and isfinite(rung["dims"][dim])
+                    dim in _scores(rung) and isfinite(_scores(rung)[dim])
                     for dim in contract_dimensions
                 )
             ]
