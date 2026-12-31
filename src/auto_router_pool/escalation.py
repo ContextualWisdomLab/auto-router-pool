@@ -2,18 +2,10 @@
 
 Two paths, one measured roster:
 
-**Runtime path.** A failed request escalates only through what LiteLLM already
-serves: the tier's own fallback list (``tier_model_configs``) and the
-router-level tier handoffs. This module never writes a deployment setting; it
-derives, for each published tier, the escalation chain a failed request would
-climb and reports where the published fallback graph cannot express that climb
-(``escalation_blocked``). The runtime contract is:
-
-- one failed call retries the same tier's next entry (LiteLLM's own fallback),
-- a tier exhausted hands off to the next tier (``apply.ensure_tier_fallbacks``),
-- the taxonomy fixes which direction is "up": quality ascends
-  ``T_SIMPLE < T_CHAT < T_CODE_LOW < T_CODE < T_OPS < FRONTIER_LOW <
-  FRONTIER``; media tiers are terminal and never escalate to text.
+**Runtime report.** A failed request can follow the fallback edges LiteLLM
+already serves. This module never writes a deployment setting or reads the
+fallback graph. It reports each tier's published member order and proposes
+the next tier using the task taxonomy. Media tiers never escalate to text.
 
 **Refresh path.** The same failures are recorded per tick into
 ``<home>/escalation-failures.json`` and compiled into the next solve as inputs
@@ -139,41 +131,35 @@ def _rung_rank(effort: str | None) -> int:
 
 
 def runtime_escalation_ladder(tier_map: dict) -> dict:
-    """Per published task tier, the escalation chain a failed request climbs.
+    """Report published member order and a taxonomy proposal for each tier.
 
-    The chain is ordered weakest to strongest by the taxonomy -- it is the
-    climb order this planner reports, not a copy of LiteLLM's fallback list,
-    which walks the tier's published order. Every step is a member the tier
-    (or the next tier up) already publishes, so following the chain needs no
-    configuration change; whether the next tier is actually reachable is the
-    published tier handoff's decision, which this report derives from the
-    tier map alone and does not verify. A tier with no stronger published
-    tier reports ``escalation_blocked: terminal``; a tier whose next step is
-    only a weaker or equal rung reports ``escalation_blocked:
-    no_higher_rung``.
-
-    Returns ``{tier: {"chain": [(model, effort), ...], "next_tier": name|None,
-    "blocked": reason|None}}``. Read-only: nothing here touches the registry.
+    ``chain`` lists the members in publication order. The fallback graph can
+    omit edges between members, so the list does not prove reachability.
+    ``proposed_next_tier`` names the next tier in the taxonomy if it has a
+    higher effort rung than this tier's strongest rung. The proposal neither
+    verifies nor creates a fallback edge. ``blocked`` explains when there is
+    no proposal: ``terminal``, ``empty_tier``, or ``no_higher_rung``.
     """
     published = [t for t in TASK_ESCALATION_ORDER if t in (tier_map or {})]
     out: dict = {}
     for index, tier in enumerate(published):
-        entries = [entry for entry in (tier_map.get(tier) or []) if entry]
-        chain = sorted(entries, key=lambda entry: _rung_rank(entry[1]))
-        next_tier = published[index + 1] if index + 1 < len(published) else None
+        chain = [entry for entry in (tier_map.get(tier) or []) if entry]
+        candidate = published[index + 1] if index + 1 < len(published) else None
         blocked = None
-        if not next_tier:
+        if not candidate:
             blocked = "terminal"
-        elif not entries:
+        elif not chain:
             blocked = "empty_tier"
-        elif not any(
-            _rung_rank(entry[1]) > _rung_rank(chain[-1][1])
-            for entry in (tier_map.get(next_tier) or []) if entry
-        ):
-            blocked = "no_higher_rung"
+        else:
+            strongest = max(_rung_rank(entry[1]) for entry in chain)
+            if not any(
+                _rung_rank(entry[1]) > strongest
+                for entry in (tier_map.get(candidate) or []) if entry
+            ):
+                blocked = "no_higher_rung"
         out[tier] = {
             "chain": chain,
-            "next_tier": next_tier,
+            "proposed_next_tier": candidate if blocked is None else None,
             "blocked": blocked,
         }
     return out
@@ -210,7 +196,7 @@ def should_escalate(failure_type: str, *, retry_count: int,
 HISTORY_FILE = "escalation-failures.json"
 
 
-def _clean_entry(entry: dict) -> dict | None:
+def _clean_entry(entry: object) -> dict | None:
     """Validate a history entry's structure and counts; return entry or None."""
     if not isinstance(entry, dict):
         return None
@@ -231,6 +217,9 @@ def _clean_entry(entry: dict) -> dict | None:
                 isinstance(count, int) and not isinstance(count, bool)
                 and count >= 0
                 for count in misses_by_tier.values())):
+        return None
+    tier = entry.get("tier")
+    if tier is not None and not isinstance(tier, str):
         return None
     successes = entry.get("successes")
     if successes is not None and (
@@ -264,10 +253,10 @@ def load_history(home: str | os.PathLike) -> dict:
 
 def record(history: dict, failure: Failure) -> dict:
     """Add one failure to a history dict (mutates and returns it)."""
-    entry = history.setdefault(
-        failure.key,
-        {"failures": 0, "types": {}, "tier": failure.tier},
-    )
+    key = failure.key
+    entry = _clean_entry(history.get(key))
+    if entry is None:
+        entry = history[key] = {"failures": 0, "types": {}, "tier": failure.tier}
     entry["failures"] += 1
     entry["types"][failure.failure_type] = (
         entry["types"].get(failure.failure_type, 0) + 1
@@ -275,7 +264,9 @@ def record(history: dict, failure: Failure) -> dict:
     if failure.tier and not entry.get("tier"):
         entry["tier"] = failure.tier
     if failure.tier and failure.failure_type == FailureType.QUALITY_MISS:
-        misses = entry.setdefault("misses_by_tier", {})
+        misses = entry.get("misses_by_tier")
+        if misses is None:
+            misses = entry["misses_by_tier"] = {}
         misses[failure.tier] = misses.get(failure.tier, 0) + 1
     return history
 

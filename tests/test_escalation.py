@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from auto_router_pool import escalation as esc
-from auto_router_pool import tiers
+from auto_router_pool import apply, tiers
 
 
 class ClassifyFailureTest(unittest.TestCase):
@@ -37,21 +37,30 @@ class ClassifyFailureTest(unittest.TestCase):
 
 
 class RuntimeLadderTest(unittest.TestCase):
-    def test_chain_follows_the_taxonomy(self):
-        tier_map = {
-            tiers.T_SIMPLE: [("a", "low"), ("b", "medium")],
-            tiers.T_CHAT: [("c", "medium")],
-            tiers.FRONTIER: [("d", "xhigh")],
-        }
+    def test_chain_preserves_published_order(self):
+        entries = [("cheap", "high"), ("costly", "low")]
+        tier_map = {tiers.T_SIMPLE: entries, tiers.T_CHAT: [("c", "medium")]}
         ladder = esc.runtime_escalation_ladder(tier_map)
-        self.assertEqual(ladder[tiers.T_SIMPLE]["next_tier"], tiers.T_CHAT)
-        self.assertEqual(
-            ladder[tiers.T_SIMPLE]["chain"],
-            [("a", "low"), ("b", "medium")],
-        )
-        # The hardest tier is terminal: there is no stronger published tier.
-        self.assertEqual(ladder[tiers.FRONTIER]["blocked"], "terminal")
-        self.assertIsNone(ladder[tiers.FRONTIER]["next_tier"])
+        published, _ = tiers.build(tier_map)
+        self.assertEqual(ladder[tiers.T_SIMPLE]["chain"], entries)
+        self.assertEqual([name for name, _ in ladder[tiers.T_SIMPLE]["chain"]],
+                         published[tiers.T_SIMPLE])
+        # Reordering the report must not lower the rung used for comparison.
+        self.assertEqual(ladder[tiers.T_SIMPLE]["blocked"], "no_higher_rung")
+
+    def test_taxonomy_proposal_does_not_claim_a_cross_tier_handoff(self):
+        tier_map = {
+            tiers.T_SIMPLE: [("a", "low")],
+            tiers.T_CHAT: [("b", "medium")],
+        }
+        self.assertEqual(apply.tier_fallback_targets(
+            [], tiers_override={"auto": tier_map}), [])
+        ladder = esc.runtime_escalation_ladder(tier_map)
+        self.assertNotIn("next_tier", ladder[tiers.T_SIMPLE])
+        self.assertEqual(ladder[tiers.T_SIMPLE]["proposed_next_tier"],
+                         tiers.T_CHAT)
+        self.assertEqual(ladder[tiers.T_CHAT]["blocked"], "terminal")
+        self.assertIsNone(ladder[tiers.T_CHAT]["proposed_next_tier"])
 
     def test_media_tiers_never_appear(self):
         tier_map = {tiers.T_IMAGE: [("gen", None)], tiers.T_VIDEO: [("gen", None)]}
@@ -210,10 +219,35 @@ class HistoryTest(unittest.TestCase):
             (esc.history_path(home)).write_text(
                 '{"m1@high": {"failures": "bad", "types": {}},'
                 ' "m2@low": {"failures": 1, "types": ["http_5xx"]},'
+                ' "bad@low": {"failures": 1, "types": {"http_5xx": "bad"}},'
+                ' "tier@low": {"failures": 1, "types": {"quality_miss": 1}, "tier": []},'
                 ' "m3@mid": {"failures": 2, "types": {"http_5xx": 2}}}',
                 encoding="utf-8")
             loaded = esc.load_history(home)
         self.assertEqual(list(loaded), ["m3@mid"])
+
+    def test_record_replaces_corrupt_entry_and_counts_new_miss(self):
+        for entry in (
+            {"failures": 2, "types": ["http_5xx"]},
+            {"failures": 2, "types": {"quality_miss": "bad"}},
+            {"failures": 2, "types": {"quality_miss": 2}, "misses_by_tier": []},
+        ):
+            with self.subTest(entry=entry):
+                history = {"m@high": entry}
+                esc.record(history, esc.Failure("m", "high",
+                                                esc.FailureType.QUALITY_MISS,
+                                                tier=tiers.T_CHAT))
+                self.assertEqual(history["m@high"]["failures"], 1)
+                inputs = esc.solve_inputs(history, resolution_step=1.0)
+                self.assertEqual(inputs["floor_bumps"], {tiers.T_CHAT: 1})
+
+    def test_record_keeps_valid_counts_with_null_tier_breakdown(self):
+        history = {"m@high": {"failures": 2, "types": {"http_5xx": 2},
+                              "misses_by_tier": None}}
+        esc.record(history, esc.Failure("m", "high", esc.FailureType.QUALITY_MISS,
+                                        tier=tiers.T_CHAT))
+        self.assertEqual(history["m@high"]["failures"], 3)
+        self.assertEqual(history["m@high"]["misses_by_tier"], {tiers.T_CHAT: 1})
 
 
 if __name__ == "__main__":

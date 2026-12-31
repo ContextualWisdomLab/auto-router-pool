@@ -747,15 +747,13 @@ and the climb is designed on two separate paths
 ([docs/escalation-tiering.md](docs/escalation-tiering.md),
 [ADR 0039](docs/adr/0039-escalation-tiering.md)):
 
-**The runtime path stays inside LiteLLM's own fallback scope.** A failed
-request retries the next entry of its tier, then hands off to the next tier
-through the edges `apply.ensure_tier_fallbacks` already publishes. The climb's
-direction is the taxonomy's quality order, weakest to strongest, and media
-tiers never climb to text. Nothing about a deployment is rewritten at request
-time: `escalation.runtime_escalation_ladder` derives, read-only, the chain a
-failed request would follow from the published tier map and reports where the
-published graph cannot express the climb (`terminal`, `empty_tier`,
-`no_higher_rung`).
+**The runtime path stays inside LiteLLM's own fallback scope.**
+`apply.ensure_tier_fallbacks` publishes eligible edges to later members of the
+same tier. The read-only `escalation.runtime_escalation_ladder` lists members in
+publication order and reports a taxonomy proposal as `proposed_next_tier`.
+The proposal does not establish that the fallback graph can reach that tier.
+Media tiers are omitted. The report explains absent proposals with
+`terminal`, `empty_tier`, or `no_higher_rung`.
 
 **The refresh path feeds failure history into the next solve.** The
 instrumentation hook that records per-tick failures into

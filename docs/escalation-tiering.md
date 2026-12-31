@@ -19,20 +19,18 @@ instructions를 실제 구현 수준으로 쓰고, (4) 승급 판단 기준을 �
 
 실패한 요청은 이 풀이 게시한 fallback graph 안에서만 승급한다:
 
-1. 1차 실패 → 같은 tier의 fallback list 다음 항목으로 이동 (LiteLLM 기본 동작).
-2. tier 고갈 → `apply.ensure_tier_fallbacks`가 게시한 tier handoff로 다음
-   tier로 이동. 승급 방향은 품질 오름차순 taxonomy를 따른다:
+1. `apply.ensure_tier_fallbacks`는 같은 tier에서 게시 순서상 뒤에 있는
+   멤버로의 fallback 연결을 구성한다.
+2. 승급 제안 방향은 품질 오름차순 taxonomy를 따른다:
    `명시 정보 추출·단순 분류·고정 규칙 처리 < 대화·요약·번역·창작 텍스트 <
    코드 작업 낮은 노력 < 코드·데이터·도구 사용 < 복잡한 코딩·시스템 설계·
    기업 지식 업무 < 최고난도 추론 낮은 노력 < 최고난도 추론·심층 연구·복잡한
-   장기 작업`. media tier는 승급 대상이 아니다 — 이미지/비디오 요청은 텍스트
-   rung으로 갈 수 없다.
-3. 배포 설정(reasoning_effort, rpm/tpm, fallbacks)은 승급을 위해 런타임에
-   변경하지 않는다. 배포가 게시한 것만 사용한다 — `escalation.runtime_escalation_ladder`
-   는 게시된 tier map에서 각 tier의 승급 체인을 읽기 전용으로 파생하고,
-   표현 불가능한 승급(`terminal`: 더 강한 게시 tier가 없음, `empty_tier`:
-   게시 멤버가 없음, `no_higher_rung`: 다음 tier의 가장 강한 rung이 자기
-   tier의 최강 rung보다 세지 않음)을 보고한다.
+   장기 작업`. media tier는 제안에서 제외한다.
+3. `escalation.runtime_escalation_ladder`는 배포 설정을 변경하지 않고
+   게시된 멤버 순서를 반환한다. `proposed_next_tier`는 taxonomy에 따른
+   제안이며, 실제 fallback graph의 연결을 확인하거나 만들지 않는다.
+   제안이 없으면 `terminal`(상위 게시 tier 없음), `empty_tier`(게시 멤버
+   없음), `no_higher_rung`(다음 tier에 더 높은 effort 없음)을 보고한다.
 
 ### 풀 갱신 경로 (cron run)
 
