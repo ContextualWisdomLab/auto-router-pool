@@ -96,3 +96,38 @@ indicators.  Pairs are disjoint so each residual block stays positive
 definite.  ESEM and CTC(M-1) are compared by Vuong test on identical
 rows.  This remains shadow evidence: allocation and dimension floors
 do not read it.
+
+## Eid parameterization and indicator-set correction (2026-12-31 KST)
+
+The reported CTC(M-1) solution was explained wrongly. In Eid (2000)
+the trait factor is the true score of the reference-method indicator:
+the reference trait loading is fixed to 1, the reference intercept is
+0, and the trait mean and variance are free. A standardized reference
+loading near 1 is therefore near-zero residual variance, not a
+definitional consequence of being the reference. The std.lv fit is
+the same model under rescaling; the record now also carries the Eid
+reparameterization and its APA table, asserted against a lavaan
+marker model on the fixture data.
+
+The 12-indicator set was also indefensible: the cache carries 32
+benchmark fields and most were silently unused, and lcr (AA-LCR, a
+long-context benchmark) was misassigned as an instruction indicator.
+Traits and benchmark methods do not fully cross, because each
+benchmark measures one task type. Variants fitted on the live cache
+(213 rows) eliminated as follows: five traits with 12 indicators hit
+residual-variance and trait-correlation boundaries with no standard
+errors; dropping the science trait or the sparse external benchmarks
+still hit a boundary; expanding to eight traits and 27 indicators
+removed the residual boundary but drove trait correlations to 1; a
+two-tier general-plus-specific model and a general-plus-specific-plus
+-method model both hit residual boundaries. The retained structure is
+three traits (coding, agentic, reasoning) with every usable cache
+benchmark for those traits, 13 indicators, no residual boundary, and
+standard errors present; its log-likelihood matches the lavaan Eid
+marker model on the same rows. Science, knowledge, multimodal,
+operations, and calendar traits are dropped from CTC(M-1) for the
+trait-correlation boundary, and instruction and long_context have one
+cache indicator each, so their trait variance is not separated from
+residual variance. The shadow record inventory lists every cache
+benchmark field, its observed count, and its exclusion reason.
+External-only rows are counted, not pooled into the CTC rows.

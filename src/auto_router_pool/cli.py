@@ -1134,79 +1134,97 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
 # cache (GPQA, HLE, IFBench) fills that benchmark's indicator instead of a
 # generic other column.
 #
-# trait -> (task_type, reference field, reference benchmark snake name,
-#           other field, other benchmark snake name)
-CTC_TASK_BENCHMARKS = {
-    "code": ("coding", "frontierCode20", "frontier_code_2_0",
-             "scicode", "scicode"),
-    "agentic": ("agentic", "terminalBench41", "terminal_bench_4_1",
-                "terminalBench40", "terminal_bench_4_0"),
-    "science": ("science", "terminalBenchScience", "terminal_bench_science",
-                "gpqa", "gpqa"),
-    "reasoning": ("reasoning", "hleDiamond", "hle_diamond", "hle", "hle"),
-    "instruction": ("instruction", "ifbench", "ifbench", "lcr", "lcr"),
-}
-CTC_TRAITS = tuple(CTC_TASK_BENCHMARKS)
-CTC_TASK_TYPES = tuple(v[0] for v in CTC_TASK_BENCHMARKS.values())
-CTC_OTHER_TASK = {t: v[3] for t, v in CTC_TASK_BENCHMARKS.items()}
-# External board benchmark -> (trait, indicator).  A board whose benchmark
-# already has a cache indicator fills that indicator; a different benchmark
-# (SWE-bench Verified, Terminal-Bench 2.0) gets its own.
-CTC_EXTERNAL_BENCHMARK = {
-    "swe-bench-verified": ("code", "coding_swe_bench_verified"),
-    "terminal-bench-2.0": ("agentic", "agentic_terminal_bench_2_0"),
-    "gpqa": ("science", "science_gpqa"),
-    "hle": ("reasoning", "reasoning_hle"),
-    "ifbench": ("instruction", "instruction_ifbench"),
-}
-
-
-def _ctc_indicator(trait, which):
-    task_type, _, reference, _, other = CTC_TASK_BENCHMARKS[trait]
-    return f"{task_type}_{reference if which == 'reference' else other}"
-
-
-CTC_INDICATORS = tuple(
-    [_ctc_indicator(t, "reference") for t in CTC_TRAITS]
-    + [_ctc_indicator(t, "other") for t in CTC_TRAITS]
-    + ["coding_swe_bench_verified", "agentic_terminal_bench_2_0"]
+# CTC(M-1) indicator set, redefined 2026-12-31 after the 12-indicator
+# set produced boundary solutions.  The cache carries 32 benchmark
+# fields; the previous set used one reference and one other benchmark
+# per trait for five traits and pooled the rest away.  Traits and
+# benchmark methods do not fully cross in these data: each benchmark
+# measures one task type, so a benchmark method factor is only
+# estimable as the shared deviation of the non-reference benchmarks.
+# The structure that is identified without a residual-variance
+# boundary is three traits (coding, agentic, reasoning) with every
+# usable cache benchmark for those traits: 13 indicators.  Science,
+# knowledge, multimodal, operations, and calendar traits were dropped
+# from CTC(M-1) because adding any of them drives a trait correlation
+# to 1 and singularises the information matrix; instruction and
+# long_context have one cache indicator each (ifbench, lcr), so their
+# trait variance is not separated from residual variance.  lcr is the
+# AA long-context benchmark, not an instruction benchmark; the previous
+# instruction_lcr indicator misassigned it.  All 32 cache fields, their
+# observed counts, and the exclusion reason for each unused field are
+# recorded in the shadow record inventory.
+#
+# (source field, task_type, benchmark snake name, is_reference)
+CTC_BENCHMARKS = (
+    ("frontierCode20", "coding", "frontier_code_2_0", True),
+    ("scicode", "coding", "scicode", False),
+    ("frontierCode", "coding", "frontier_code", False),
+    ("terminalBench41", "agentic", "terminal_bench_4_1", True),
+    ("terminalBench40", "agentic", "terminal_bench_4_0", False),
+    ("terminalBench21", "agentic", "terminal_bench_2_1", False),
+    ("terminalbenchHard", "agentic", "terminal_bench_hard", False),
+    ("critptAgenticHard", "agentic", "critpt_hard", False),
+    ("tauBanking", "agentic", "tau_banking", False),
+    ("tau2", "agentic", "tau_2", False),
+    ("hleDiamond", "reasoning", "hle_diamond", True),
+    ("hle", "reasoning", "hle", False),
+    ("critpt", "reasoning", "critpt", False),
 )
+CTC_TRAITS = ("coding", "agentic", "reasoning")
+CTC_TASK_TYPES = CTC_TRAITS
+CTC_INDICATORS = tuple(f"{t}_{b}" for _, t, b, _ in CTC_BENCHMARKS)
 CTC_REFERENCE_INDICATORS = frozenset(
-    _ctc_indicator(t, "reference") for t in CTC_TRAITS)
+    f"{t}_{b}" for _, t, b, ref in CTC_BENCHMARKS if ref)
+# External board benchmark -> indicator it fills for overlapping models.
+# External-only rows are a different population (models with no cache
+# row) and are not pooled into the CTC rows; their counts are recorded
+# in the inventory instead.
+CTC_EXTERNAL_BENCHMARK = {
+    "swe-bench-verified": ("coding", "coding_swe_bench_verified"),
+    "terminal-bench-2.0": ("agentic", "agentic_terminal_bench_2_0"),
+    "hle": ("reasoning", "reasoning_hle"),
+}
+# Cache fields not in the CTC set, with the reason each is excluded.
+CTC_EXCLUDED_FIELDS = {
+    "terminalBenchScience": "science trait dropped: trait correlation boundary",
+    "gpqa": "science trait dropped: trait correlation boundary",
+    "frontierphysics": "science trait dropped: trait correlation boundary",
+    "gdpval": "knowledge trait dropped: trait correlation boundary",
+    "omniscience": "knowledge trait dropped: trait correlation boundary",
+    "healthbench": "knowledge trait dropped: trait correlation boundary",
+    "healthbenchProfessional": "knowledge trait dropped: boundary",
+    "mmmuPro": "multimodal trait dropped: trait correlation boundary",
+    "vials": "multimodal trait dropped: trait correlation boundary",
+    "itBenchSre": "operations trait dropped: trait correlation boundary",
+    "automationBenchPartialScore": "operations trait dropped: boundary",
+    "analystAgent": "operations trait dropped: trait correlation boundary",
+    "calendarBench": "calendar trait dropped: trait correlation boundary",
+    "mkaClimbWsr": "calendar trait dropped: trait correlation boundary",
+    "ifbench": "instruction trait: single cache indicator, trait variance "
+               "not separated from residual variance",
+    "lcr": "long_context trait: single cache indicator; AA-LCR is a "
+           "long-context benchmark, not instruction",
+    "aime25": "sparse: fewer than 10 observed rows in the cache",
+    "livecodebench": "sparse: fewer than 10 observed rows in the cache",
+    "apexAgents": "sparse: 10 observed rows, agentic trait already has 7",
+    "multiTurn": "no observed values in the cache",
+}
 
 
 def _ctc_naming_record():
-    """Legacy-to-new indicator naming table, recorded with each shadow fit."""
     rows = []
-    for trait in CTC_TRAITS:
-        task_type, ref_field, ref_bench, other_field, other_bench = (
-            CTC_TASK_BENCHMARKS[trait])
+    for field, task_type, benchmark, is_ref in CTC_BENCHMARKS:
         rows.append({
-            "indicator": _ctc_indicator(trait, "reference"),
-            "task_type": task_type, "benchmark": ref_bench,
-            "source_field": ref_field, "method": "reference_benchmark",
-            "legacy_name": f"{trait}__aa",
+            "indicator": f"{task_type}_{benchmark}",
+            "task_type": task_type, "benchmark": benchmark,
+            "source_field": field,
+            "method": "reference_benchmark" if is_ref else "other_benchmark",
+            "legacy_name": None,
         })
-        rows.append({
-            "indicator": _ctc_indicator(trait, "other"),
-            "task_type": task_type, "benchmark": other_bench,
-            "source_field": other_field, "method": "other_benchmark",
-            "legacy_name": f"{trait}__other",
-        })
-    for benchmark, (trait, indicator) in CTC_EXTERNAL_BENCHMARK.items():
-        if indicator in CTC_INDICATORS and all(
-                r["indicator"] != indicator for r in rows):
-            rows.append({
-                "indicator": indicator,
-                "task_type": CTC_TASK_BENCHMARKS[trait][0],
-                "benchmark": indicator.split("_", 1)[1],
-                "source_field": benchmark, "method": "other_benchmark",
-                "legacy_name": f"{trait}__other",
-            })
     return rows
 
 
-FACTOR_SHADOW_RECORD_VERSION = 3
+FACTOR_SHADOW_RECORD_VERSION = 4
 
 # General-model dimension indicators under the same naming rule:
 # dimension -> <task_type>_<benchmark>.
@@ -1234,7 +1252,6 @@ DIMENSION_INDICATORS = {
 ESEM_RESIDUAL_PAIRS = (
     ("agentic_terminal_bench_4_1", "agentic_terminal_bench_4_0"),
     ("reasoning_hle_diamond", "reasoning_hle"),
-    ("instruction_ifbench", "instruction_lcr"),
 )
 ESEM_RESIDUAL_RATIONALE = {
     "agentic_terminal_bench_4_1|agentic_terminal_bench_4_0": (
@@ -1243,42 +1260,36 @@ ESEM_RESIDUAL_RATIONALE = {
     "reasoning_hle_diamond|reasoning_hle": (
         "HLE-Diamond is a subset of the HLE item pool, so the two "
         "indicators share items beyond the reasoning factor"),
-    "instruction_ifbench|instruction_lcr": (
-        "the two instruction task-type indicators are both "
-        "constraint-following evaluations whose procedure bundle is "
-        "shared beyond the instruction factor"),
 }
 
 
 def _ctc_shadow_input(population, home, norm):
     """Trait-by-method rows for the CTC(M-1) shadow model.
 
-    Reference method: the Artificial Analysis dimension benchmark per task
-    type.  Other benchmarks: another benchmark task per task type from the
-    same cache, plus external evidence boards.  Each benchmark is its own
-    ``<task_type>_<benchmark>`` indicator; an external board fills the
-    indicator of its own benchmark, never a pooled other column.  External
-    scores enter by their percentile inside their board distribution,
-    equipercentile-linked to normal scores like every other indicator.
-    Returns (rows, labels, diagnostics).
+    Every usable cache benchmark for the three CTC traits is its own
+    ``<task_type>_<benchmark>`` indicator, rank-normalised by its
+    within-benchmark percentile.  The diagnostics carry the full cache
+    field inventory: every benchmark field, its observed count, and
+    whether it is in the CTC set or excluded and why, so an indicator
+    set that silently drops benchmarks cannot recur unnoticed.
+    External evidence boards fill only overlapping cache models;
+    external-only rows are a different population and are counted, not
+    pooled.  Returns (rows, labels, diagnostics).
     """
     raw_rows, labels = [], []
+    field_counts = {}
     for name in sorted(population or {}):
         for effort in sorted(population[name] or {}):
             entry = population[name][effort] or {}
             tasks = entry.get("tasks") or {}
+            for field, value in tasks.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    field_counts[field] = field_counts.get(field, 0) + 1
             row = {indicator: None for indicator in CTC_INDICATORS}
-            for trait in CTC_TRAITS:
-                _, ref_field, _, other_field, _ = CTC_TASK_BENCHMARKS[trait]
-                for which, field in (("reference", ref_field),
-                                     ("other", other_field)):
-                    value = tasks.get(field)
-                    row[_ctc_indicator(trait, which)] = (
-                        float(value)
-                        if isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        else None
-                    )
+            for field, task_type, benchmark, _ in CTC_BENCHMARKS:
+                value = tasks.get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    row[f"{task_type}_{benchmark}"] = float(value)
             if sum(v is not None for v in row.values()) >= 2:
                 raw_rows.append(row)
                 labels.append(f"{name}|{effort}")
@@ -1333,19 +1344,15 @@ def _ctc_shadow_input(population, home, norm):
             for label, row in zip(labels, rows):
                 if label.split("|")[0] == slug:
                     for key, value in values.items():
-                        if row.get(key) is None:
+                        if key in row and row.get(key) is None:
                             row[key] = value
-            continue
-        row = {indicator: values.get(indicator)
-               for indicator in CTC_INDICATORS}
-        if any(v is not None for v in row.values()):
-            rows.append(row)
-            labels.append(f"{model}|external")
     diagnostics["overlap"] = {}
-    for trait in CTC_TRAITS:
-        task_type = CTC_TASK_BENCHMARKS[trait][0]
-        reference = _ctc_indicator(trait, "reference")
-        others = [n["indicator"] for n in _ctc_naming_record()
+    naming = _ctc_naming_record()
+    for task_type in CTC_TASK_TYPES:
+        reference = next(n["indicator"] for n in naming
+                         if n["task_type"] == task_type
+                         and n["method"] == "reference_benchmark")
+        others = [n["indicator"] for n in naming
                   if n["task_type"] == task_type
                   and n["indicator"] != reference]
         diagnostics["overlap"][task_type] = {
@@ -1361,6 +1368,22 @@ def _ctc_shadow_input(population, home, norm):
                 if r[reference] is not None
                 and any(r[o] is not None for o in others)),
         }
+    in_set = {field for field, _, _, _ in CTC_BENCHMARKS}
+    diagnostics["benchmark_inventory"] = {
+        field: {
+            "observed": field_counts.get(field, 0),
+            "in_ctc_set": field in in_set,
+            "excluded_reason": None if field in in_set
+            else CTC_EXCLUDED_FIELDS.get(field, "not mapped to a CTC trait"),
+        }
+        for field in sorted(set(field_counts) | in_set
+                            | set(CTC_EXCLUDED_FIELDS))
+    }
+    diagnostics["cross_table"] = {
+        task_type: [n["benchmark"] for n in naming
+                    if n["task_type"] == task_type]
+        for task_type in CTC_TASK_TYPES
+    }
     return rows, labels, diagnostics
 
 
@@ -1518,6 +1541,22 @@ def record_factor_model_shadow(population, home) -> dict:
         "indicator_naming": naming,
         "effects": factor_model.separate_effects(
             ctc_record["models"]["ctc_m1"], spec.traits),
+        "eid": factor_model.eid_ctc_m1_reparameterization(
+            ctc_record["models"]["ctc_m1"], indicators),
+        "eid_apa_table": factor_model.eid_apa_table(
+            factor_model.eid_ctc_m1_reparameterization(
+                ctc_record["models"]["ctc_m1"], indicators),
+            title="CTC(M-1), Eid (2000) parameterization"),
+        "boundary": {
+            "residual_variance_below_1e_6": sorted({
+                coef["indicator"]
+                for coef in ctc_record["models"]["ctc_m1"]["coefficients"]
+                if coef["residual_variance"] < 1e-6}),
+            "factor_correlation_abs_above_0_99": sorted(
+                pair for pair, value in
+                ctc_record["models"]["ctc_m1"]["factor_correlations"].items()
+                if abs(value) > 0.99),
+        },
         "models": ctc_record["models"],
         "comparisons": ctc_record["comparisons"],
         "apa_tables": ctc_record["apa_tables"],
