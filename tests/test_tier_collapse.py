@@ -386,7 +386,7 @@ class PartialTierFillTest(unittest.TestCase):
             }
 
         inventory = contracts.inventory([
-            eye("__advisor_eye"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
+            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
                 "model_name": "plain",
                 "model_info": {"id": "plain-1", "mode": "chat"},
             },
