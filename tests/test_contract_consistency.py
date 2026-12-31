@@ -61,6 +61,89 @@ class PromptFollowsPublishedTiersTest(unittest.TestCase):
                       policy["classification_prompt"])
 
 
+
+class ScrapingAndPlaywrightPromptTest(unittest.TestCase):
+    """Scraping/Playwright difficulty is judged in the classifier contract.
+
+    Operator directive 2026-12-31 (#286): scraping and Playwright browser
+    control are classified by remaining judgment, not page or click count.
+    Software concerns (robots.txt, terms, rate limits, provenance) stay out
+    of the prompt; they belong to the scraping software.
+    """
+
+    def test_definitions_and_examples_carry_scraping_and_playwright(self):
+        self.assertIn("주어진 HTML", tiers.AUTO_DEFINITIONS[tiers.T_SIMPLE])
+        self.assertIn("스크래핑이 아니며", tiers.AUTO_DEFINITIONS[tiers.T_CHAT])
+        low = tiers.AUTO_DEFINITIONS[tiers.T_CODE_LOW]
+        self.assertIn("페이지네이션 규칙이 이미 정해진 수집", low)
+        self.assertIn("locator와 대기 조건이 이미 정해진", low)
+        code = tiers.AUTO_DEFINITIONS[tiers.T_CODE]
+        for phrase in ("새 사이트 구조", "Playwright", "agentic", "iframe",
+                       "무한 스크롤", "접근성 트리"):
+            self.assertIn(phrase, code)
+        ops = tiers.AUTO_DEFINITIONS[tiers.T_OPS]
+        for phrase in ("수집 파이프라인", "데이터 품질", "재로그인", "병렬 브라우저"):
+            self.assertIn(phrase, ops)
+        self.assertIn("시각 배치", tiers.AUTO_DEFINITIONS[tiers.T_VISION])
+        self.assertIn("Playwright", tiers.AUTO_EXAMPLES[tiers.T_CODE_LOW])
+        self.assertIn("Playwright", tiers.AUTO_EXAMPLES[tiers.T_CODE])
+        self.assertIn("크롤러", code)
+        self.assertIn("데이터 API 엔드포인트와 파라미터가 이미 알려져",
+                      tiers.AUTO_DEFINITIONS[tiers.T_CODE_LOW])
+        for phrase in ("JavaScript 렌더링", "네트워크 요청을 추적", "자리표시자",
+                       "단순 추출이 아닙니다"):
+            self.assertIn(phrase, code)
+        self.assertIn("검색 조건 조합", ops)
+        self.assertIn("JavaScript 실행 뒤 채워지는",
+                      tiers.AUTO_EXAMPLES[tiers.T_CODE])
+        self.assertIn("데이터 경로를 찾는 판단", tiers.AUTO_PROMPT)
+        self.assertIn("AST 질의", tiers.AUTO_DEFINITIONS[tiers.T_CODE_LOW])
+        for phrase in ("minified 번들의 AST", "소스맵", "역추적"):
+            self.assertIn(phrase, code)
+        for phrase in ("난독화", "동적 코드 생성", "WebAssembly", "실행 추적"):
+            self.assertIn(phrase, ops)
+        self.assertIn("AST를", tiers.AUTO_EXAMPLES[tiers.T_CODE])
+        self.assertIn("정적 분석과 실행 추적", tiers.AUTO_EXAMPLES[tiers.T_OPS])
+        self.assertIn("요청 기록 도구를 실행", tiers.AUTO_DEFINITIONS[tiers.T_CODE_LOW])
+        self.assertIn("단일 엔드포인트의 API 클라이언트", code)
+        for phrase in ("공개 API가 없는 웹사이트", "타입 있는 API 클라이언트",
+                       "요청 서명", "장기 agentic"):
+            self.assertIn(phrase, ops)
+        self.assertIn("API 클라이언트를 작성하고 검증", tiers.AUTO_EXAMPLES[tiers.T_OPS])
+        self.assertIn("AST 분석도 위 기준을 따로 충족할",
+                      tiers.AUTO_DEFINITIONS[tiers.FRONTIER])
+
+    def test_prompt_names_scraping_only_with_a_code_tier(self):
+        with_code = tiers.classifier_prompt(
+            [tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE_LOW, tiers.T_CODE],
+            tiers.T_CHAT)
+        self.assertIn("스크래핑·크롤링과 Playwright", with_code)
+        self.assertIn("접근성 트리로 판단할 수 있는 Playwright 제어는 화면 해석이 아니며",
+                      with_code)
+        without_code = tiers.classifier_prompt(
+            [tiers.T_SIMPLE, tiers.T_CHAT], tiers.T_CHAT)
+        self.assertNotIn("스크래핑", without_code)
+        self.assertNotIn("Playwright", without_code)
+
+    def test_scraping_prompt_names_only_published_tiers(self):
+        from itertools import combinations
+
+        names_all = (tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE_LOW,
+                     tiers.T_CODE, tiers.T_OPS, tiers.T_VISION)
+        for size in range(1, len(names_all) + 1):
+            for names in combinations(names_all, size):
+                prompt = tiers.classifier_prompt(names, tiers.T_CHAT)
+                for tier in tiers.TASK_TIERS:
+                    if tier not in names:
+                        self.assertNotIn(tier, prompt, (names, tier))
+
+    def test_software_concerns_stay_out_of_the_prompt(self):
+        contract_text = tiers.AUTO_PROMPT + "".join(
+            tiers.AUTO_DEFINITIONS.values()) + "".join(
+            tiers.AUTO_EXAMPLES.values())
+        for phrase in ("robots.txt", "이용약관", "rate limit", "출처 기록"):
+            self.assertNotIn(phrase, contract_text)
+
 class ContractErrorsTest(unittest.TestCase):
     def base(self):
         names = (tiers.T_SIMPLE, tiers.T_CHAT)
