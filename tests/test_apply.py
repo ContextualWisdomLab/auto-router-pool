@@ -2084,6 +2084,39 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertEqual(client.posts[0][1]["model"], "auto")
         self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
 
+    def test_one_router_429_is_partial_and_keeps_the_other_verdict(self):
+        # #296 negative test: auto-advisor alone is rate-limited; auto's
+        # proven dispatch must survive and the failure must name its router.
+        class ByModel(RoutingClient):
+            def post(self, path, body, **kwargs):
+                self.posts.append((path, body))
+                if body["model"] == "auto-advisor":
+                    return {"error_status": 429}
+                return {"model": "budget", "choices": [{"finish_reason": "stop"}]}
+
+        rows = [live_router(self.TIERS), live_router(self.TIERS, name="auto-advisor")]
+        result = apply.routing_check(ByModel(rows, []))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["ok_routers"], ["auto"])
+        self.assertEqual(
+            result["failed_routers"],
+            [{"router": "auto-advisor", "reason": "unavailable_429"}],
+        )
+
+    def test_every_router_failing_is_failed_not_partial(self):
+        class AllDown(RoutingClient):
+            def post(self, path, body, **kwargs):
+                self.posts.append((path, body))
+                return {"error_status": 429}
+
+        rows = [live_router(self.TIERS), live_router(self.TIERS, name="auto-advisor")]
+        result = apply.routing_check(AllDown(rows, []))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["ok_routers"], [])
+        self.assertEqual(len(result["failed_routers"]), 2)
+
     def test_classifier_fallback_is_not_proof_of_successful_classification(self):
         """A tier member may answer even though the classifier failed its job."""
         client = RoutingClient(

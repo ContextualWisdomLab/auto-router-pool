@@ -1917,7 +1917,11 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     happens, ``routes`` (recent spend rows) shows a real request that already
     landed on a tier member, which is stronger evidence than one test call.
 
-    Returns ``{"ok": bool, "routers": [...]}``; a router is ``ok`` only when the
+    Returns ``{"ok": bool, "status": ..., "routers": [...]}`` where ``status``
+    is ``ok`` only when every router passed, ``partial`` when some passed and
+    some failed, and ``failed`` when none passed; ``ok`` stays the all-pass
+    verdict so a partial failure is never reported as success. A router is
+    ``ok`` only when the
     served group is one of its tier members (or its declared default model),
     and the gateway does not report a classifier failure. A classifier fallback
     can prove dispatch, but it cannot certify the classification path as healthy.
@@ -1925,7 +1929,8 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     info = client.get("/model/info")
     status = info.get("error_status") if isinstance(info, dict) else None
     if status is not None:
-        return {"ok": False, "error": f"model_info_{status}", "routers": []}
+        return {"ok": False, "status": "failed", "error": f"model_info_{status}",
+                "routers": [], "ok_routers": [], "failed_routers": []}
     rows = info.get("data") or []
     watched = set(router_names) or discover_router_names(rows)
     if not watched:
@@ -1990,8 +1995,25 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
             _route_one(client, row, names_of, routes, edges, families, deployment_kinds)
             for row in watched_rows
         ]
+    # Each router keeps its own verdict: one router's 429 must not erase
+    # another router's proven dispatch, and a partial failure must not be
+    # flattened into either plain success or plain failure (#296).
+    ok_routers = [item["router"] for item in results if item["ok"]]
+    failed_routers = [
+        {"router": item["router"], "reason": item.get("reason")}
+        for item in results if not item["ok"]
+    ]
+    if results and not failed_routers:
+        status = "ok"
+    elif ok_routers:
+        status = "partial"
+    else:
+        status = "failed"
     return {
-        "ok": bool(results) and all(item["ok"] for item in results),
+        "ok": status == "ok",
+        "status": status,
+        "ok_routers": ok_routers,
+        "failed_routers": failed_routers,
         "routers": results,
     }
 
