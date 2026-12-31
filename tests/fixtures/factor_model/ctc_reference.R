@@ -1,5 +1,5 @@
 suppressMessages({library(lavaan); library(nonnest2)})
-d <- read.csv("/tmp/ctc_reference_data.csv")
+d <- read.csv("tests/fixtures/factor_model/ctc_reference_data.csv")
 m_trait <- "
 code =~ code_aa + code_other
 science =~ science_aa + science_other

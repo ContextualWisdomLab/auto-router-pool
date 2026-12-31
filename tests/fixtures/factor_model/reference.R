@@ -1,5 +1,5 @@
 suppressMessages({library(lavaan); library(nonnest2)})
-d <- read.csv("/tmp/reference_data.csv")
+d <- read.csv("tests/fixtures/factor_model/reference_data.csv")
 m1 <- "g =~ a + b + c + d + e + f"
 m2 <- "g =~ a + b + c\n h =~ d + e + f"
 m3 <- "g =~ a + b + d\n h =~ c + e + f"

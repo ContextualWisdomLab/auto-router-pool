@@ -854,20 +854,21 @@ def _fit_with_spec(rows, spec, *, missing_mechanism="MAR",
                 loading_se=(None if rotation else
                             se_by_name.get(f"cross_loading:{name}|{extra}")),
                 standardized_loading=(
-                    cross_loading / math.sqrt(sigma[j, j])
-                    if sigma[j, j] > 0 else 0.0),
+                    cross_loading / math.sqrt(total_var)
+                    if total_var > 0 else 0.0),
                 intercept=float(nu[j]),
                 intercept_se=se_by_name.get(f"intercept:{name}"),
                 residual_variance=residual,
                 residual_variance_se=None,
                 observed=int(np.sum(~np.isnan(data[:, j]))),
                 missing=int(np.sum(np.isnan(data[:, j]))),
+                # An estimated method loading is not fixed; only the
+                # rotation and single-indicator cases carry a fixed note.
                 fixed=("cross-loading (target rotation; loading SE not "
                        "estimated)" if rotation else
-                       "cross-loading (method factor)"
-                       if extra not in spec.single else
                        "single cross-loading: fixed to 1 "
-                       "(assumption, not estimated)"),
+                       "(assumption, not estimated)"
+                       if extra in spec.single else None),
             ))
 
     # Fit indices against the saturated and independence models, both FIML.
@@ -894,7 +895,12 @@ def _fit_with_spec(rows, spec, *, missing_mechanism="MAR",
         baseline_chi = max(2 * (saturated_ll - baseline_ll), 0.0)
         baseline_df = saturated_params - baseline_params
         cfi = 1 - max(chi_square - df, 0.0) / max(baseline_chi - baseline_df, chi_square - df, 1e-12)
-        tli = ((baseline_chi / baseline_df) - (chi_square / df)) / ((baseline_chi / baseline_df) - 1) if df > 0 else None
+        if df > 0 and baseline_df > 0:
+            baseline_ratio = baseline_chi / baseline_df
+            tli = ((baseline_ratio - (chi_square / df))
+                   / (baseline_ratio - 1)) if baseline_ratio != 1 else None
+        else:
+            tli = None
         rmsea = math.sqrt(max(chi_square - df, 0.0) / (df * (n - 1))) if df > 0 else None
         fit = FitIndices(
             chi_square=chi_square, df=df,
@@ -1517,7 +1523,7 @@ def shadow_record(
 ) -> dict:
     """Fit each candidate model, compare them, and build a shadow record.
 
-    A model value is either a plain factor -> indicators mapping or a dict
+    A model value is a CtcM1Spec, a plain factor -> indicators mapping, or a dict
     with ``model`` plus optional ``cross_loadings``,
     ``fixed_correlations``, and ``residual_correlations`` (the CTC(M-1)
     method factor enters that way), or a dict with ``esem_target``
@@ -1528,7 +1534,12 @@ def shadow_record(
     """
     fits = {}
     for name, spec in models.items():
-        if isinstance(spec, Mapping) and "esem_target" in spec:
+        if isinstance(spec, CtcM1Spec):
+            fits[name] = fit_factor_model(
+                rows, spec.model, missing_mechanism=missing_mechanism,
+                cross_loadings=spec.cross_loadings,
+                fixed_correlations=spec.fixed_correlations)
+        elif isinstance(spec, Mapping) and "esem_target" in spec:
             fits[name] = fit_esem_model(
                 rows, spec["esem_target"],
                 factors=spec.get("factors"),
@@ -1618,11 +1629,16 @@ def ctc_m1_spec(
     indicators: Mapping[str, tuple[str, str]],
     *,
     reference_method: str,
+    rows: Sequence[Mapping[str, object]] | None = None,
 ) -> CtcM1Spec:
     """Build a CTC(M-1) specification from indicator -> (trait, method).
 
     Indicator names are the caller's column names.  The returned model,
     cross_loadings, and fixed_correlations pass straight to fit_factor_model.
+    Identification is only reported when ``rows`` show at least one row in
+    which the reference method and each non-reference method are both
+    observed; without co-observed rows the method covariance is never
+    observed, so the verdict fails closed.
     """
     traits = tuple(dict.fromkeys(trait for trait, _ in indicators.values()))
     methods = tuple(dict.fromkeys(method for _, method in indicators.values()))
@@ -1638,20 +1654,11 @@ def ctc_m1_spec(
     for name, (trait, method) in indicators.items():
         model[trait].append(name)
         if method != reference_method:
-            # The method factor is indicated by this method's indicators;
-            # list the first on the factor itself is wrong, so every
-            # non-reference indicator cross-loads and the factor's own
-            # indicator list stays the cross-loaded set.
+            # An indicator sits in exactly one primary list in
+            # fit_factor_model; method-factor membership is expressed only
+            # through cross-loadings, so the method factor's primary list
+            # stays empty and is declared by its cross-loadings alone.
             cross.setdefault(name, []).append(method_factors[method])
-            model[method_factors[method]].append(name)
-    # An indicator may sit in exactly one primary list in fit_factor_model;
-    # method-factor membership is expressed only through cross-loadings, so
-    # remove the duplicates from the primary lists and keep one placeholder
-    # removed entirely: a factor with no primary indicator is declared by
-    # its cross-loadings alone.
-    for method, factor in method_factors.items():
-        model[factor] = []
-    model = {factor: names for factor, names in model.items() if names or factor in method_factors.values()}
     fixed = {}
     for trait in traits:
         for factor in method_factors.values():
@@ -1694,6 +1701,22 @@ def ctc_m1_spec(
             "two methods the CTC(M-1) model has negative degrees of freedom. "
             "Add a third trait measured by both methods."
         )
+    elif rows is None:
+        identified = False
+        note = (
+            "co-observation not checked: pass rows so identification rests "
+            "on rows where both methods are observed, not on the indicator "
+            "layout alone."
+        )
+    elif _ctc_unobserved_methods(indicators, reference_method, rows):
+        identified = False
+        note = (
+            "no row observes both the reference method and method(s) "
+            + ", ".join(_ctc_unobserved_methods(
+                indicators, reference_method, rows))
+            + "; the method covariance is never observed, so method "
+            "specificity is not identified from these rows."
+        )
     else:
         identified = True
         note = (
@@ -1711,6 +1734,27 @@ def ctc_m1_spec(
         identified=identified,
         identification_note=note,
     )
+
+
+def _ctc_unobserved_methods(indicators, reference_method, rows):
+    """Non-reference methods never co-observed with the reference method."""
+    def observed(row, names):
+        return any(
+            row.get(name) is not None
+            and not (isinstance(row.get(name), float)
+                     and math.isnan(row.get(name)))
+            for name in names)
+    reference_names = [name for name, (_, method) in indicators.items()
+                       if method == reference_method]
+    missing = []
+    for method in dict.fromkeys(m for _, m in indicators.values()):
+        if method == reference_method:
+            continue
+        names = [name for name, (_, m) in indicators.items() if m == method]
+        if not any(observed(row, reference_names) and observed(row, names)
+                   for row in rows):
+            missing.append(method)
+    return missing
 
 
 def _ctc_degrees_of_freedom(indicators, traits, reference_method) -> int:
