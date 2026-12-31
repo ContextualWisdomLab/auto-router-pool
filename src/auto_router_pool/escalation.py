@@ -360,7 +360,7 @@ def solve_inputs(history: dict, *, resolution_step: float | None = None,
         share = escalating_total / attempts if attempts else 0.0
         multiplier = 1.0 + share
         if cost_multiplier_cap is not None:
-            multiplier = min(multiplier, cost_multiplier_cap)
+            multiplier = max(1.0, min(multiplier, cost_multiplier_cap))
         multipliers[key] = multiplier
         if escalating_total >= 2 and entry.get("successes") is not None:
             excluded.append(key)
