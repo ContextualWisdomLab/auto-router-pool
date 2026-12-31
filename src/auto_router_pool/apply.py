@@ -797,7 +797,8 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         info = row.get("model_info") or {}
         declaration_changed = vision_published and (
             info.get("supports_vision") is not True
-            or info.get("input_modalities") != ["text", "image"]
+            or ("input_modalities" in info
+                and info.get("input_modalities") != ["text", "image"])
         )
         cap_changed = (
             (cap is not None
@@ -905,9 +906,15 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if vision_published:
                 # Clients decide whether an image may be attached from
                 # this declaration; a vision tier behind an undeclared
-                # router is unreachable from them (#276).
+                # router is unreachable from them (#276). Only fields the
+                # row already carries are written: a field absent from
+                # model_info has no rollback removal, and refusing it
+                # would refuse the whole batch (2026-12-31 apply_incomplete
+                # on the live auto row, whose input_modalities is absent
+                # while supports_vision is present as null).
                 info["supports_vision"] = True
-                info["input_modalities"] = ["text", "image"]
+                if "input_modalities" in change["previous_model_info"]:
+                    info["input_modalities"] = ["text", "image"]
             change["model_info"] = info
         changes.append(change)
     return changes
@@ -1139,7 +1146,8 @@ def _receipt_load(path: Path) -> tuple[list[dict], str | None, int]:
         params = change.get("litellm_params", {})
         if (not isinstance(info, dict) or not isinstance(params, dict)
                 or not (info or params)
-                or not set(info) <= {"max_input_tokens", "max_output_tokens", "max_tokens"}
+                or not set(info) <= {"max_input_tokens", "max_output_tokens", "max_tokens",
+                                     "supports_vision", "input_modalities"}
                 or not isinstance(change.get("previous_model_info", {}), dict)
                 or ("previous_model_info" not in change and any(
                     f"previous_{key}" not in change for key in info))
@@ -1290,7 +1298,16 @@ def apply(client, changes: list[dict], recovery_receipt=None,
             )
     for change in changes:
         restore = _patch_body(change, rollback=True)
-        missing_info = [key for key, value in restore.get("model_info", {}).items() if value is None]
+        # A field the row already carries as null (the live router row's
+        # supports_vision) rolls back by patching null back: that is the
+        # exact previous value, not a removal. Only a field absent from
+        # the previous model_info cannot be restored truthfully.
+        previous_info = change.get("previous_model_info")
+        missing_info = [
+            key for key, value in restore.get("model_info", {}).items()
+            if value is None
+            and not (isinstance(previous_info, dict) and key in previous_info)
+        ]
         previous = change.get("previous") or {}
         missing_params = [key for key in restore.get("litellm_params", {})
                           if key not in previous or previous[key] is None]

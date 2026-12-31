@@ -50,3 +50,15 @@ override, the anchor gap, the single-live-unit vision tier and its dead
 counterpart, and the published declaration with both classifier shapes.
 Live verification is the `auto` row in `/model/info` after the next
 applied refresh and an image request answered through `auto`.
+
+## Addendum (2026-12-31, live apply)
+
+The first tick that planned the vision tier ended `apply_incomplete`:
+"cannot apply fields without a supported rollback removal". The live
+`auto` row carries `supports_vision: null` and no `input_modalities`
+field at all, and the apply guard treated a null rollback value as an
+unsupported removal, refusing the whole batch. A field present as null
+rolls back by patching null back, which is its exact previous value;
+only a field absent from the previous `model_info` cannot be restored.
+`apply.plan` therefore writes `input_modalities` only when the row
+already carries it, and the declaration rests on `supports_vision`.

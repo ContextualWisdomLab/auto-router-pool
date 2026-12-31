@@ -457,9 +457,25 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertTrue(changes[0]["config"]["modality_routing"])
         self.assertEqual(changes[0]["model_info"]["supports_vision"], True)
-        self.assertEqual(
-            changes[0]["model_info"]["input_modalities"], ["text", "image"]
-        )
+        # input_modalities is absent from the live router row, so it is
+        # not written: a field with no rollback removal must not refuse
+        # the whole batch.
+        self.assertNotIn("input_modalities", changes[0]["model_info"])
+
+    def test_declaration_apply_rolls_back_to_explicit_null(self):
+        # Live 2026-12-31: apply_incomplete, "cannot apply fields without
+        # a supported rollback removal", because supports_vision was
+        # present as null and the guard treated null as absent.
+        row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["supports_vision"] = None
+        client = FakeClient([row])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"supports_vision": True},
+            "previous_model_info": {"id": "auto-id", "supports_vision": None},
+        }
+        apply.apply(client, [change])
+        self.assertIs(row["model_info"]["supports_vision"], True)
 
     def test_classifier_vision_only_for_a_vision_classifier(self):
         # #276: image parts go to the classifier only when its own
