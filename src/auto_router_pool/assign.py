@@ -519,14 +519,14 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     resolutions = resolutions or {}
     costs = [run_cost(rung, mix) for _, rung in candidates]
     targets: list[float] = []
-    for index, (_, rung) in enumerate(candidates):
+    for index, (name, rung) in enumerate(candidates):
         own = _rung_vector(rung, dimensions)
         best = None
-        for other_index, (_, other) in enumerate(candidates):
+        for other_index, (other_name, other) in enumerate(candidates):
             if other_index == index:
                 continue
             # Fix 7: exclude banned/unavailable/unsupported candidates
-            if other in unavailable:
+            if other_name in unavailable:
                 continue
             vector = _rung_vector(other, dimensions)
             # Fix 2: exclude candidates where all dimensions equal the failed rung
@@ -1429,6 +1429,9 @@ def roles(ladders: dict, previous: dict | None = None,
                 tuple(floors),
                 dimensional_resolution(ladders, tuple(floors)),
                 mix=mix,
+                unavailable={name for name, rung in candidates
+                              if name in unavailable or name in excluded or name in unproven
+                              or not rung.get("price_measured", True)},
             ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
