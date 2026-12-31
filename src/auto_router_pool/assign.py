@@ -1436,7 +1436,9 @@ def roles(ladders: dict, previous: dict | None = None,
                 mix=mix,
                 unavailable={name for name, rung in candidates
                               if name in unavailable or name in excluded or name in unproven
-                              or not rung.get("price_measured", True)},
+                              or not rung.get("price_measured", True)
+                              or ((levels := (effort_support or {}).get(name)) is not None
+                                  and rung["effort"] not in levels)},
             ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
