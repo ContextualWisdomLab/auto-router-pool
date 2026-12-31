@@ -385,8 +385,11 @@ class PartialTierFillTest(unittest.TestCase):
                 },
             }
 
+        smart_pool = eye("smart-pool")
+        smart_pool["litellm_params"] = {"model": "auto_router/complexity_router"}
         inventory = contracts.inventory([
-            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
+            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), smart_pool,
+            eye("eye-a"), eye("eye-b"), eye("eye-c"), {
                 "model_name": "plain",
                 "model_info": {"id": "plain-1", "mode": "chat"},
             },

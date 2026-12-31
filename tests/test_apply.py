@@ -1606,7 +1606,8 @@ class ApplyTest(unittest.TestCase):
         def failing_second(path, body):
             calls.append((path, body))
             if len(calls) == 2:
-                return {"error_status": 400, "error_body": {"detail": "bad"}}
+                return {"error_status": 400, "error_body": {
+                    "detail": "Auto-router target 'auto' must be a configured model."}}
             return orig_patch(path, body)
 
         client.patch = failing_second
@@ -1618,10 +1619,36 @@ class ApplyTest(unittest.TestCase):
             },
             "small",
         )
-        with self.assertRaisesRegex(RuntimeError, "patch failed for auto-classify: error_400"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "patch failed for auto-classify: error_400: "
+            "Auto-router target 'auto' must be a configured model",
+        ):
             apply.apply(client, changes)
         # First router was rolled back to 500000; second failed before applying.
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+
+    def test_plan_refuses_router_tier_member(self):
+        # A router member rejects the whole gateway patch with HTTP 400;
+        # the plan refuses that router and still publishes the others.
+        rows = [
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto-classify", 500000, {"SIMPLE": [("small", "low")]}),
+            model("small", 131072),
+        ]
+        refused = {}
+        changes = apply.plan(
+            rows,
+            {
+                "auto": {tiers.T_VISION: [("auto", "medium")]},
+                "auto-classify": {"SIMPLE": [("small", "low")]},
+            },
+            "small",
+            refused=refused,
+        )
+        self.assertEqual(refused["auto"]["reason"], "router_tier_member")
+        self.assertEqual(refused["auto"]["members"], ["auto"])
+        self.assertNotIn("auto", [c["model_name"] for c in changes])
 
     def test_rollback_error_is_not_reported_as_restored(self):
         class RollbackRejectingClient(FakeClient):

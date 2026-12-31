@@ -335,9 +335,15 @@ def deployment(row: dict) -> dict:
         reasoning_source = None
     advertised = info.get("supports_function_calling")
     claim = advertised_claim(info)
+    params = row.get("litellm_params") or {}
     return {
         "deployment": identifier,
         "blocked": blocked,
+        # A complexity router is not a configured model the gateway accepts
+        # as another router's tier member: the write is rejected with
+        # HTTP 400 ("must be a configured model") and the whole batch rolls
+        # back. The route identity, not the group label, decides.
+        "router": str(params.get("model") or "").startswith("auto_router/"),
         "vision": supports_vision(info),
         "operations": operations,
         "tools": tools,

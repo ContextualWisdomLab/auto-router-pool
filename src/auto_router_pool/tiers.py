@@ -2037,6 +2037,11 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
         # likewise cannot answer the fallback.
         if model in have or model.startswith("__") or model in ROUTERS:
             continue
+        # An operator-named router is still a router: its deployments carry
+        # the auto_router/ route identity in the evidence inventory.
+        deployments = (evidence.get(model) or {}).get("deployments") or []
+        if any(item.get("router") for item in deployments):
+            continue
         if quota_banned(model, quota):
             continue
         if contracts.verdict(contract, evidence.get(model)):
