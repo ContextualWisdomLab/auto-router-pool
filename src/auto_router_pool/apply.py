@@ -1439,11 +1439,15 @@ def tier_fallback_targets(rows: list[dict], catalog: dict | None = None,
         )
     handoffs = tier_handoffs(planned_rows, catalog)
     unavailable = set(unavailable or ())
+    # Only the target must be able to answer. The source being unavailable
+    # (cooling down, blocked, probe-timed-out) is the exact state the edge
+    # exists for (#276): dropping source-unavailable handoffs removed the
+    # vision fallback at the moment the first vision group cooled down.
     return [
         (source, target)
         for source, targets in handoffs.items()
         for target in targets
-        if source not in unavailable and target not in unavailable
+        if target not in unavailable
     ]
 
 
@@ -1528,7 +1532,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             unavailable=active_unavailable,
         )
         if source not in aliases and target not in aliases
-        and source not in active_unavailable and target not in active_unavailable
+        and target not in active_unavailable
         and (source not in tool_sources or tool_ready(target))
     ]
     # A fallback only helps when the target can answer the request the source
@@ -1548,7 +1552,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
         for target in list(targets):
             edge = (source, target)
             stale_managed = edge in old_owned and edge not in wanted_handoffs
-            unavailable_edge = source in active_unavailable or target in active_unavailable
+            unavailable_edge = target in active_unavailable
             # A fallback endpoint or source with no deployment at all is a dead
             # edge: LiteLLM resolves the name, finds nothing and returns a
             # routing error on every retry. Remove it like an unavailable group.
@@ -1567,7 +1571,6 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             (target, source) not in owned
             and target not in aliases
             and target not in exploration
-            and source not in active_unavailable
             and target not in active_unavailable
             and kinds.get(source, "chat") != "mixed"
             and kinds.get(target, "chat") == kinds.get(source, "chat")

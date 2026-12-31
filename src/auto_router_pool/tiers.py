@@ -1988,6 +1988,54 @@ def _cheapest_partial_fill(candidates, assigned, role, cap, admit,
     return [(model, effort) for _cost, _neg, model, effort in pool[:2]]
 
 
+def _vision_fill(router, tier, existing, evidence, effort_support,
+                 candidates=None):
+    """Declared-vision members that give a vision tier a fallback (#276).
+
+    An image request cannot fall through to a text tier, so a vision tier
+    with fewer than two distinct groups is a single point of failure: when
+    the one group's deployments cool down, modality routing answers 429
+    instead of handing to another vision model. The fill therefore admits
+    every group whose live deployments declare image input (the tier
+    contract verdict, which already requires an unblocked deployment),
+    cheapest measured run cost first, whether or not this tick's chat
+    probe reached it -- a probe timeout is exactly the cooldown state the
+    fallback exists for, and the contract evidence is the admission row.
+    """
+    contract = enforced_contract(router, tier)
+    if not contract or not contract.get("vision") or not evidence:
+        return list(existing)
+    have = {model for model, _ in existing}
+    pool = []
+    for model in evidence:
+        if model in have:
+            continue
+        if contracts.verdict(contract, evidence.get(model)):
+            continue
+        effort = _supported_band(
+            model, effort_cap(router, tier) or "medium", effort_support
+        )
+        if effort is None:
+            continue
+        cost = float("inf")
+        rungs = (candidates or {}).get(model) or {}
+        for rung_effort in reversed(
+            EFFORT_ORDER[:EFFORT_ORDER.index(effort) + 1]
+        ) if effort in EFFORT_ORDER else ():
+            entry = rungs.get(rung_effort)
+            if entry and entry[0] is not None:
+                cost = float(entry[0])
+                break
+        pool.append((cost, model, effort))
+    pool.sort()
+    entries = list(existing)
+    for _cost, model, effort in pool:
+        if len(entries) >= 2:
+            break
+        entries.append((model, effort))
+    return entries
+
+
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                        evidence=None, gaps=None, withheld=(),
                        effort_support=None, candidates=None) -> dict:
@@ -2033,6 +2081,36 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
         for tier, role in plan.items():
             if (router, tier) in withheld:
                 continue
+            existing = list(tier_map.get(tier) or [])
+            contract = enforced_contract(router, tier)
+            if contract and contract.get("vision") and len(existing) < 2:
+                # A vision tier is modality-bound (#276): one group is a
+                # single point of failure and no group at all rejects the
+                # image request, so pad it from declared-vision evidence
+                # before the generic fill, which would judge it by the
+                # chat probe that just timed out.
+                entries = _vision_fill(
+                    router, tier, existing, evidence, effort_support,
+                    candidates,
+                )
+                if len(entries) > len(existing):
+                    tier_map[tier] = entries
+                    if gaps is not None:
+                        gaps.append({
+                            "router": router,
+                            "tier": tier,
+                            "role": role,
+                            "kept": [model for model, _ in entries],
+                            "relaxed": "vision_fallback_fill",
+                            "reason": (
+                                "the vision tier held fewer than two "
+                                "declared-vision groups; it is filled from "
+                                "live image-input evidence so a cooling "
+                                "group hands the image request to another "
+                                "vision model instead of answering 429"
+                            ),
+                        })
+                    continue
             if tier in tier_map and tier_map[tier]:
                 continue
             if is_media(router, tier):
