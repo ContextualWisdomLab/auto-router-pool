@@ -5,6 +5,8 @@ import unittest
 
 from auto_router_pool import tiers
 
+OUTPUT_ONLY_TIER = "출력은 반드시 게시된 tier 이름 하나만"
+
 
 def ladder(model, effort, value, dims=None):
     entry = {"index": value} if dims is None else {"index": None, "dims": dims}
@@ -48,8 +50,13 @@ class SubdivideTiersTest(unittest.TestCase):
             **ladder("b", "low", None, dims={"code": 20.0, "intel": 12.0}),
         }
         sub = tiers.subdivide_tiers({tiers.T_CHAT: [("a", "low"), ("b", "low")]},
-                                    ladders)
+                                    ladders, dimensions=["code", "intel"])
         self.assertEqual(len(sub[tiers.T_CHAT]), 2)
+        # Without named dimensions, coordinates of different scales are
+        # never minimised together and no dims-only cell is fabricated.
+        unnamed = tiers.subdivide_tiers(
+            {tiers.T_CHAT: [("a", "low"), ("b", "low")]}, ladders)
+        self.assertEqual(unnamed[tiers.T_CHAT], [])
 
     def test_dimensions_select_the_measured_axis(self):
         # The caller's coordinates own the cells: an unrelated coordinate that
@@ -88,7 +95,7 @@ class ClassifierInstructionsTest(unittest.TestCase):
         self.assertIn(tiers.T_CHAT, text)
         self.assertNotIn(tiers.FRONTIER, text)
         # Input signals, output format and the catch-all are all present.
-        self.assertIn("출력은 반드시 게시된 tier 이름 하나만", text)
+        self.assertIn(OUTPUT_ONLY_TIER, text)
         self.assertIn("어느 tier에도 확신이 없으면", text)
         self.assertIn("입력 신호는", text)
 
@@ -106,7 +113,7 @@ class ClassifierInstructionsTest(unittest.TestCase):
                                 tiers.AUTO_EXAMPLES, tiers.T_CHAT)
         prompt = config["classification_prompt"]
         self.assertIn(tiers.T_CHAT, prompt)
-        self.assertIn("출력은 반드시 게시된 tier 이름 하나만", prompt)
+        self.assertIn(OUTPUT_ONLY_TIER, prompt)
 
     def test_selection_rules_stay_in_the_published_prompt(self):
         # ADR 0039 keeps the pre-0039 selection rules: lowest qualifying tier,

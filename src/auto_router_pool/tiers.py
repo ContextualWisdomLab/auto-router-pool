@@ -2908,8 +2908,11 @@ def subdivide_tiers(tier_map: dict, ladders: dict, dimensions=None) -> dict:
         variants = (ladders or {}).get(model) or {}
         entry = variants.get(effort) or {}
         dims = entry.get("dims") or {}
-        if dims:
-            selected = [dims[d] for d in (dimensions or dims) if d in dims]
+        if dims and dimensions:
+            # Only caller-named coordinates may be minimised together: the
+            # caller asserts they share one measured axis. Without named
+            # dimensions, dims coordinates are never mixed across scales.
+            selected = [dims[d] for d in dimensions if d in dims]
             if selected:
                 return min(selected)
         return entry.get("index")

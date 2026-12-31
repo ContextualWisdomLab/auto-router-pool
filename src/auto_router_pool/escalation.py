@@ -218,9 +218,24 @@ def _clean_entry(entry: dict) -> dict | None:
     types = entry.get("types")
     if not isinstance(failures, int) or isinstance(failures, bool):
         return None
+    if failures < 0:
+        return None
     if not isinstance(types, dict) or not all(
             isinstance(count, int) and not isinstance(count, bool)
+            and count >= 0
             for count in types.values()):
+        return None
+    misses_by_tier = entry.get("misses_by_tier")
+    if misses_by_tier is not None and (
+            not isinstance(misses_by_tier, dict) or not all(
+                isinstance(count, int) and not isinstance(count, bool)
+                and count >= 0
+                for count in misses_by_tier.values())):
+        return None
+    successes = entry.get("successes")
+    if successes is not None and (
+            not isinstance(successes, int) or isinstance(successes, bool)
+            or successes < 0):
         return None
     return entry
 
@@ -281,6 +296,7 @@ def save_history(home: str | os.PathLike, history: dict) -> bool:
 
 def solve_inputs(history: dict, *, resolution_step: float | None = None,
                  quality_miss_share: float | None = None,
+                 cost_multiplier_cap: float | None = None,
                  ) -> dict:
     """Compile failure history into inputs of the next role/tier solve.
 
@@ -348,7 +364,13 @@ def solve_inputs(history: dict, *, resolution_step: float | None = None,
         # reliability pass prices: paying run price for a call that did not
         # answer. Measured failures with no success evidence are unmeasured,
         # not infinite; exclusion stays the caller's measured-rate decision.
-        multipliers[key] = 1.0 + escalating_total  # bounded by the caller's cap
+        successes = int(entry.get("successes") or 0)
+        attempts = total + successes
+        share = escalating_total / attempts if attempts else 0.0
+        multiplier = 1.0 + share
+        if cost_multiplier_cap is not None:
+            multiplier = min(multiplier, cost_multiplier_cap)
+        multipliers[key] = multiplier
         if escalating_total >= 2 and entry.get("successes") is not None:
             excluded.append(key)
     return {
@@ -366,7 +388,8 @@ def _unmeasured_groups(history: dict) -> set:
         if _clean_entry(entry) is None:
             continue
         types = entry.get("types") or {}
-        dominant = max(types.items(), key=lambda item: item[1])[0] if types else ""
-        if escalates(dominant) and entry.get("successes") is None:
+        recorded = [kind for kind, count in types.items() if count]
+        if recorded and all(escalates(kind) for kind in recorded) \
+                and entry.get("successes") is None:
             groups.add(key)
     return groups

@@ -153,8 +153,12 @@ class HistoryTest(unittest.TestCase):
         }
         inputs = esc.solve_inputs(history)
         self.assertEqual(inputs["excluded"], ["m1@high"])
+        # Failure share, not raw count: 1/(1+1) and 2/(2+3).
         self.assertEqual(inputs["cost_multipliers"],
-                         {"m1@low": 2.0, "m1@high": 3.0})
+                         {"m1@low": 1.5, "m1@high": 1.4})
+        capped = esc.solve_inputs(history, cost_multiplier_cap=1.2)
+        self.assertEqual(capped["cost_multipliers"],
+                         {"m1@low": 1.2, "m1@high": 1.2})
         self.assertEqual(inputs["unmeasured"], [])
 
     def test_unmeasured_is_reported_not_excluded(self):
@@ -179,6 +183,26 @@ class HistoryTest(unittest.TestCase):
         inputs = esc.solve_inputs(history, resolution_step=1.0)
         self.assertEqual(inputs["floor_bumps"],
                          {tiers.T_CHAT: 1, tiers.T_CODE: 1})
+
+    def test_negative_counts_are_dropped(self):
+        # A negative quality-miss count must never lower a tier floor.
+        inputs = esc.solve_inputs({
+            "m1@high": {"failures": 1,
+                        "types": {esc.FailureType.QUALITY_MISS: -2},
+                        "tier": tiers.T_CHAT},
+            "m2@low": {"failures": -1, "types": {}},
+        }, resolution_step=1.0)
+        self.assertEqual(inputs["floor_bumps"], {})
+        self.assertEqual(inputs["cost_multipliers"], {})
+
+    def test_mixed_failure_types_are_not_unmeasured(self):
+        # Unmeasured requires every recorded failure to be escalation-worthy.
+        inputs = esc.solve_inputs({
+            "m1@high": {"failures": 3,
+                        "types": {esc.FailureType.HTTP_5XX: 2,
+                                  esc.FailureType.HTTP_429: 1}},
+        })
+        self.assertNotIn("m1@high", inputs["unmeasured"])
 
     def test_damaged_history_entries_are_dropped(self):
         # A malformed entry proves nothing; its valid sibling survives.
