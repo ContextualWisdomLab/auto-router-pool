@@ -166,3 +166,6 @@ class BenchmarkExpansionTest(unittest.TestCase):
         # The construct contract did not grow: the linked evidence entered
         # existing dimensions only.
         self.assertEqual(set(contract), {"instruction", "reasoning"})
+
+if __name__ == "__main__":
+    unittest.main()
