@@ -793,6 +793,36 @@ class RolesTest(unittest.TestCase):
             self.assertGreater(barred["unavailable"], 0)
         self.assertIn("quality_floors:premium", final["attempted"])
 
+    def test_unmeasured_quota_relaxes_at_the_selection_bar(self):
+        """Live 2026-12-31: every pool candidate carried an unmeasured quota,
+        so each role program banned its whole roster and every tick reported
+        ``role_assignment_no_solution`` while the previous ``auto`` map stayed
+        live. The selection-bar relaxation must actually lift that ban."""
+        gaps: list[dict] = []
+        chosen = assign.roles(
+            self.ladders,
+            quota={name: None for name in self.ladders},
+            gaps=gaps,
+        )
+        names = {
+            required_assignment(chosen[role])[0]
+            for role in ("premium", "primary", "runner_up", "budget")
+        }
+        self.assertEqual(len(names), 4)
+        self.assertTrue(
+            any(str(gap.get("relaxed", "")).startswith("selection_bar:")
+                for gap in gaps)
+        )
+
+    def test_measured_zero_quota_stays_barred(self):
+        """Infinite scarcity is a measured zero remainder, not missing
+        evidence: the selection bar must not resurrect a depleted model."""
+        with self.assertRaises(assign.RoleAssignmentFailed):
+            assign.roles(
+                self.ladders,
+                quota={name: float("inf") for name in self.ladders},
+            )
+
     def test_provider_effort_support_is_a_role_program_constraint(self):
         """The role solver keeps unsupported measured rungs but cannot choose them."""
         support = {name: {"max"} for name in self.ladders}
