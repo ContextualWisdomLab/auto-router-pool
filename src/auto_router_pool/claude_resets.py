@@ -56,11 +56,9 @@ def parse_status(payload, now: float) -> dict | None:
     announced = data.get("announced_reset")
     scheduled_for = None
     if isinstance(announced, dict):
-        for key in ("effective_at", "announced_at"):
-            candidate = _epoch(announced.get(key))
-            if candidate is not None and candidate > now:
-                scheduled_for = candidate
-                break
+        candidate = _epoch(announced.get("effective_at"))
+        if candidate is not None and candidate > now:
+            scheduled_for = candidate
     return {"scheduled_for": scheduled_for,
             "probability_24h": None, "probability_48h": None,
             "attribution": ATTRIBUTION}
