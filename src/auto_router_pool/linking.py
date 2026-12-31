@@ -67,6 +67,14 @@ CONSTRUCTS = {
     "lcr": "instruction",
     "mmmuPro": "science",
     "gdpval": "knowledge",
+    # New benchmarks added for the benchmark-evidence expansion. Their
+    # constructs are declared (load_external_evidence refuses undeclared
+    # benchmarks) but deliberately not mapped to CONSTRUCT_DIMENSIONS, so
+    # their linked evidence loads as record-only evidence and is never
+    # admitted to tier dimensions by attach_linked_dimensions.
+    "spof-bench": "spof-bench",
+    "longbench-v2": "longbench-v2",
+    "multi-challenge": "multi-challenge",
 }
 
 EVIDENCE_FILENAME = "auto-pool-benchmark-evidence.json"
@@ -392,8 +400,9 @@ def merge_evidence(direct: dict[str, dict],
 # Construct -> tier dimension name (tiers.TASK_DIMENSIONS). The planner's
 # task ladders carry equated percentiles per dimension; a linked external
 # benchmark enters the same ladder at its board percentile, which is the
-# equipercentile coordinate itself. Coding is the one construct whose
-# dimension name differs; knowledge is the gdpval dimension.
+# equipercentile coordinate. Constructs mapped here are admitted into tier
+# ladders via attach_linked_dimensions and do compete in tier allocation;
+# unmapped constructs carry evidence-only records and are never touched.
 CONSTRUCT_DIMENSIONS = {
     "coding": "code",
     "agentic": "agentic",
@@ -401,6 +410,11 @@ CONSTRUCT_DIMENSIONS = {
     "reasoning": "reasoning",
     "instruction": "instruction",
     "knowledge": "knowledge",
+    # New benchmark constructions added for the 2026-12-30 KST evidence expansion.
+    # spof-bench maps to the agentic tier (tool-calling sequential risk agents).
+    "spof-bench": "agentic",
+    # multi-challenge maps to the instruction tier (multi-turn LLM evaluation).
+    "multi-challenge": "instruction",
 }
 
 # A linked rung's effort. External boards rarely state the effort behind a
