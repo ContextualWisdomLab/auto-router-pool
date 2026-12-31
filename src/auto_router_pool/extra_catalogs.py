@@ -3106,15 +3106,23 @@ def sync_unused_credentials(
 
     state_path = home / "unused-credentials-sync-state.json"
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        raw_state = state_path.read_bytes() if state_path.exists() else b"{}"
+        try:
+            state = json.loads(raw_state.decode("utf-8"))
+        except UnicodeDecodeError:
+            # A legacy state file written under a non-UTF-8 locale: decode
+            # with that locale (replacement only as a last resort) so
+            # pending_cleanup obligations survive instead of being dropped
+            # with the undecodable bytes.
+            import locale
+            encoding = locale.getpreferredencoding(False) or "utf-8"
+            state = json.loads(raw_state.decode(encoding, errors="replace"))
     except ValueError:
-        # Undecodable bytes (a legacy non-UTF-8 state file; UnicodeDecodeError
-        # is a ValueError) and malformed JSON are corrupt content, the same
-        # as a corrupt cursor-cloud snapshot: start from empty state so the
-        # sync recovers and an apply run rewrites a valid file, instead of
-        # failing every run until the file is deleted by hand. An unreadable
-        # file (OSError) still propagates: that is not proof the state is
-        # empty.
+        # Malformed JSON is corrupt content, the same as a corrupt
+        # cursor-cloud snapshot: start from empty state so the sync recovers
+        # and an apply run rewrites a valid file, instead of failing every
+        # run until the file is deleted by hand. An unreadable file
+        # (OSError) still propagates: that is not proof the state is empty.
         state = {}
     if not isinstance(state, dict):
         state = {}

@@ -1592,6 +1592,103 @@ def append_shadow_record(home: Path, record: dict) -> dict:
     return {"recorded": 1, "path": str(path), "rows": record.get("rows")}
 
 
+
+def eid_ctc_m1_reparameterization(fit, indicators):
+    """Re-express a std.lv CTC(M-1) fit in Eid (2000) parameterization.
+
+    Eid eq. (8): Y_ik = T_ik + E_ik for the reference method k, and
+    Y_il = mu_il + lambda_Til T_ik + lambda_Mil M_l + E_il otherwise.
+    The trait factor is the true score of the reference indicator, so the
+    reference trait loading is fixed to 1 (A_Tk = I), the reference
+    intercept is 0, the trait mean and variance are free, trait and method
+    factors are uncorrelated, and the method scale is fixed by its
+    variance.  The std.lv fit (factor variances 1, all loadings free) is
+    the same model under rescaling each trait factor by its reference
+    loading; standardized loadings, residual variances, fit, and the
+    log-likelihood are invariant.  A standardized reference loading near
+    1 therefore means near-zero residual variance (reliability near 1),
+    not a definitional consequence of being the reference.
+    """
+    coefficients = fit["coefficients"] if isinstance(fit, Mapping) else [
+        c.as_dict() if hasattr(c, "as_dict") else c.__dict__
+        for c in fit.coefficients]
+    by_pair = {(c["indicator"], c["factor"]): c for c in coefficients}
+    traits = []
+    for trait, method in indicators.values():
+        if trait not in traits:
+            traits.append(trait)
+    reference = {}
+    for name, (trait, method) in indicators.items():
+        if method == "reference_benchmark":
+            reference[trait] = name
+    trait_variances = {}
+    trait_means = {}
+    for trait in traits:
+        ref = by_pair[(reference[trait], trait)]
+        trait_variances[trait] = ref["loading"] ** 2
+        trait_means[trait] = ref["intercept"]
+    out = []
+    for name, (trait, method) in indicators.items():
+        coef = by_pair[(name, trait)]
+        scale = by_pair[(reference[trait], trait)]["loading"]
+        is_ref = method == "reference_benchmark"
+        intercept = 0.0 if is_ref else (
+            coef["intercept"] - (coef["loading"] / scale) * trait_means[trait])
+        out.append({
+            "indicator": name, "factor": trait,
+            "loading": 1.0 if is_ref else coef["loading"] / scale,
+            "loading_se": None if is_ref or coef.get("loading_se") is None
+            else coef["loading_se"] / abs(scale),
+            "standardized_loading": coef["standardized_loading"],
+            "intercept": intercept,
+            "residual_variance": coef["residual_variance"],
+            "observed": coef["observed"],
+            "fixed": "reference loading fixed to 1 (Eid, 2000)" if is_ref else None,
+        })
+        for (ind, factor), cross in by_pair.items():
+            if ind == name and factor.startswith("method:"):
+                out.append({
+                    "indicator": name, "factor": factor,
+                    "loading": cross["loading"],
+                    "loading_se": cross.get("loading_se"),
+                    "standardized_loading": cross["standardized_loading"],
+                    "intercept": intercept,
+                    "residual_variance": cross["residual_variance"],
+                    "observed": cross["observed"],
+                    "fixed": "method factor (variance fixed to 1)",
+                })
+    return {
+        "parameterization": (
+            "Eid (2000) CTC(M-1): reference trait loading fixed to 1, "
+            "reference intercept 0, trait mean and variance free, "
+            "trait-method covariance 0, method variance fixed to 1"),
+        "trait_variances": trait_variances,
+        "trait_means": trait_means,
+        "coefficients": out,
+    }
+
+
+def eid_apa_table(eid, *, table_number=1, title="CTC(M-1)"):
+    lines = [f"Table {table_number}", "", f"*{title}*", "",
+             "| Indicator | Factor | *B* | *SE* | beta | Intercept | "
+             "Residual variance | *n* observed |",
+             "|---|---|---:|---:|---:|---:|---:|---:|"]
+    for c in eid["coefficients"]:
+        se = "" if c["loading_se"] is None else format(c["loading_se"], ".2f")
+        lines.append(
+            "| " + c["indicator"] + " | " + c["factor"] + " | "
+            + format(c["loading"], ".2f") + " | " + se + " | "
+            + format(c["standardized_loading"], ".2f") + " | "
+            + format(c["intercept"], ".2f") + " | "
+            + format(c["residual_variance"], ".2f") + " | "
+            + str(c["observed"]) + " |")
+    lines += ["", "*Note.* Reference trait loadings are fixed to 1 and "
+              "reference intercepts to 0 (Eid, 2000). Blank standard "
+              "errors are fixed parameters or a singular information "
+              "matrix at a boundary estimate."]
+    return chr(10).join(lines)
+
+
 @dataclass(frozen=True)
 class CtcM1Spec:
     """Eid (2000) CTC(M-1) specification and its identification verdict.

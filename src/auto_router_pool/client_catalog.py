@@ -42,7 +42,7 @@ def load_origin(base):
     if origin not in APPROVED_ORIGINS:
         raise ValueError('Client catalog endpoint must be an approved loopback gateway')
     return origin
-AUTO_DESCRIPTION = '요청 난도를 평가해 저비용 모델 또는 고성능 모델을 선택합니다. 분류 실패 시 기본 고성능 모델을 사용합니다.'
+ROUTER_DESCRIPTION = '요청 난도를 평가해 저비용 모델 또는 고성능 모델을 선택합니다. 분류 실패 시 기본 고성능 모델을 사용합니다.'
 
 # Effort rungs a deployment can be sent, cheapest first. ``none`` is a real
 # rung only where every deployment of the group proves it; Anthropic
@@ -138,7 +138,7 @@ def rate(value):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
-def metadata_models(public, metadata, prices=None, deployments=None):
+def metadata_models(public, metadata, prices=None, deployments=None, routers=None):
     rows = public.get('data')
     if not isinstance(rows, list) or not rows:
         raise ValueError('Refusing an empty or malformed public model list')
@@ -166,6 +166,7 @@ def metadata_models(public, metadata, prices=None, deployments=None):
             default_effort = info['default_reasoning_effort']
         models[name] = {
             'name': name,
+            'router': info.get('router') is True or name in (routers or ()),
             'efforts': efforts,
             'default_effort': default_effort,
             'context': positive(row.get('max_input_tokens', info.get('context'))),
@@ -174,20 +175,24 @@ def metadata_models(public, metadata, prices=None, deployments=None):
             'input_price': rate(price.get('input_cost_per_token', info.get('input_price'))),
             'output_price': rate(price.get('output_cost_per_token', info.get('output_price'))),
             'description': info.get('description') if isinstance(info.get('description'), str) else '',
+            'behaves_as': info.get('behaves_as') if isinstance(info.get('behaves_as'), str) else None,
         }
     if not models:
         raise ValueError('Refusing a catalog with no text models')
-    if 'auto' in models:
-        # The routing policy guarantees the minimum of its eligible Luna/Sol candidates.
-                # auto stops at grok-4.7's declared 500000 input. Peer solvers stay at 922000.
-        models['auto'].update(context=500000, output=128000, input_price=None,
-                              output_price=None, description=AUTO_DESCRIPTION)
+    for info in models.values():
+        if info['router']:
+            # A router has no price of its own and advertises only the
+            # guaranteed minimum window unless metadata declares otherwise.
+            info.update(context=info['context'] or 500000,
+                        output=info['output'] or 128000,
+                        input_price=None, output_price=None,
+                        description=info['description'] or ROUTER_DESCRIPTION)
     return models
 
 
 def description(name, info):
-    if name == 'auto':
-        return AUTO_DESCRIPTION
+    if info.get('router'):
+        return info.get('description') or ROUTER_DESCRIPTION
     parts = []
     text = info.get('description', '').strip()
     # Older catalogs used private route IDs as descriptions, not user descriptions.
@@ -290,12 +295,12 @@ def codex_catalog(models, existing):
         if info.get('output'):
             row['max_tokens'] = info['output']
         # Rates and promotional speed tiers cannot be inherited by virtual/new models.
-        if name == 'auto' or name not in by_name:
+        if info.get('router') or name not in by_name:
             for field in list(row):
                 if 'price' in field or 'cost' in field:
                     row.pop(field)
             row.update(additional_speed_tiers=[], service_tiers=[], default_service_tier=None)
-        if name not in by_name and name != 'auto':
+        if name not in by_name and not info.get('router'):
             row.update(input_modalities=['text'], supports_image_detail_original=False,
                        supports_parallel_tool_calls=False, supports_reasoning_effort_updates=False)
             if info.get('reasoning') is not True:
@@ -355,12 +360,19 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node', deplo
         settings = json.loads(path.read_text())
         picker = settings.setdefault('modelPicker', {'options': [], 'replaceBuiltInOptions': False})
         options = picker.setdefault('options', [])
-        if 'auto' in current:
-            options[:] = [row for row in options if row.get('model') not in ('auto', 'auto[1m]')]
-            options.append({'model': 'auto', 'label': 'auto', 'description': AUTO_DESCRIPTION,
-                            'behavesAs': 'claude-opus-5-5'})
-        elif 'auto' in retired:
-            options[:] = [row for row in options if row.get('model') not in ('auto', 'auto[1m]')]
+        router_names = {name for name, info in models.items() if info.get('router')}
+        retired_routers = set(state.get('routers') or ()) & retired
+        picker_names = router_names | retired_routers
+        if picker_names:
+            options[:] = [row for row in options
+                          if row.get('model') not in picker_names
+                          and row.get('model') not in {name + '[1m]' for name in picker_names}]
+            for name in sorted(router_names):
+                option = {'model': name, 'label': name,
+                          'description': description(name, models[name])}
+                if models[name].get('behaves_as'):
+                    option['behavesAs'] = models[name]['behaves_as']
+                options.append(option)
         desired.append((path, dump(settings)))
 
     path = home / '.grok/config.toml'
@@ -407,8 +419,6 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node', deplo
             model = {'name': name}
             if info['context'] and info['output']:
                 model['limit'] = {'context': info['context'], 'input': info['context'], 'output': info['output']}
-                if name == 'auto':
-                    model['limit']['context'] = 1050000
             if info['input_price'] is not None and info['output_price'] is not None:
                 model['cost'] = {'input': info['input_price'] * 1000000, 'output': info['output_price'] * 1000000}
             for field in ('name', 'limit', 'cost'):
@@ -421,7 +431,7 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node', deplo
         if result.returncode:
             raise ValueError('JSONC editor failed; no client files were changed')
         desired.append((path, result.stdout))
-    next_state = {'codex_template': template, 'owned': sorted(current | retained), 'misses': {name: misses.get(name, 0) if name not in current else 0
+    next_state = {'codex_template': template, 'routers': sorted({name for name, info in models.items() if info.get('router')} | (set(state.get('routers') or ()) & retained)), 'owned': sorted(current | retained), 'misses': {name: misses.get(name, 0) if name not in current else 0
                                                                for name in current | retained}}
     desired.append((base / 'client-catalog-sync-state.json', dump(next_state)))
     credentials_written = any(
@@ -514,7 +524,9 @@ def main(argv=None) -> int:
         if not isinstance(rows, list) or not rows:
             raise ValueError('Refusing a catalog without deployment evidence')
         deployments = deployment_efforts(rows)
-        models = metadata_models(public, metadata, prices, deployments)
+        from .limits import router_names
+        models = metadata_models(public, metadata, prices, deployments,
+                                 routers=router_names(rows))
         state_path = base / 'client-catalog-sync-state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         plan, credentials_written = plan_sync(home, base, models, key, state, editor, origin, node, deployments)

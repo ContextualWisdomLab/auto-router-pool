@@ -269,8 +269,8 @@ class CtcShadowInputTest(unittest.TestCase):
 
         rng = np.random.default_rng(3)
         population = {}
-        fields = list(cli.TASK_DIMENSIONS.values()) + list(
-            cli.CTC_OTHER_TASK.values())
+        fields = list(cli.TASK_DIMENSIONS.values()) + [
+            f for f, _, _, _ in cli.CTC_BENCHMARKS] + ["lcr", "gpqa"]
         for i in range(40):
             population[f"model-{i}"] = {
                 "max": {"tasks": {f: float(50 + rng.normal(scale=10))
@@ -289,9 +289,18 @@ class CtcShadowInputTest(unittest.TestCase):
                 json.dumps(evidence))
             rows, labels, diagnostics = cli._ctc_shadow_input(
                 population, home, norm)
-        self.assertEqual(diagnostics["external_entries"], 2)
+        # gpqa is no longer a CTC indicator; only the hle entry counts.
+        self.assertEqual(diagnostics["external_entries"], 1)
         self.assertEqual(diagnostics["overlap_models"], 1)
-        self.assertTrue(any(label.endswith("|external") for label in labels))
+        # External-only rows are a different population: counted, not pooled.
+        self.assertFalse(any(label.endswith("|external") for label in labels))
+        self.assertEqual(len(rows), 40)
+        inventory = diagnostics["benchmark_inventory"]
+        self.assertTrue(inventory["frontierCode20"]["in_ctc_set"])
+        self.assertFalse(inventory["lcr"]["in_ctc_set"])
+        self.assertIn("long-context", inventory["lcr"]["excluded_reason"])
+        self.assertIn("single cache indicator",
+                      inventory["ifbench"]["excluded_reason"])
         for task_type in cli.CTC_TASK_TYPES:
             self.assertGreater(
                 diagnostics["overlap"][task_type]["both_observed"], 0,
@@ -301,25 +310,16 @@ class CtcShadowInputTest(unittest.TestCase):
         for row in rows:
             for key in row:
                 self.assertRegex(key, r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
-        self.assertIn("coding_frontier_code_2_0", rows[0])
-        self.assertIn("coding_scicode", rows[0])
-        self.assertIn("agentic_terminal_bench_4_1", rows[0])
-        self.assertIn("agentic_terminal_bench_4_0", rows[0])
-        self.assertIn("science_terminal_bench_science", rows[0])
-        self.assertIn("science_gpqa", rows[0])
-        self.assertIn("reasoning_hle_diamond", rows[0])
-        self.assertIn("reasoning_hle", rows[0])
-        self.assertIn("instruction_ifbench", rows[0])
-        self.assertIn("instruction_lcr", rows[0])
-        self.assertIn("coding_swe_bench_verified", rows[0])
-        self.assertIn("agentic_terminal_bench_2_0", rows[0])
+        self.assertEqual(len(rows[0]), 13)
+        for indicator in cli.CTC_INDICATORS:
+            self.assertIn(indicator, rows[0])
+        self.assertNotIn("instruction_lcr", rows[0])
+        self.assertNotIn("science_gpqa", rows[0])
         naming = {n["indicator"]: n for n in cli._ctc_naming_record()}
         self.assertEqual(
-            naming["coding_frontier_code_2_0"]["legacy_name"], "code__aa")
-        self.assertEqual(
-            naming["instruction_lcr"]["legacy_name"], "instruction__other")
-        self.assertEqual(
-            naming["coding_swe_bench_verified"]["task_type"], "coding")
+            naming["coding_frontier_code_2_0"]["method"],
+            "reference_benchmark")
+        self.assertEqual(naming["agentic_tau_2"]["task_type"], "agentic")
 
 
 class IndicatorNamingTest(unittest.TestCase):
@@ -525,15 +525,15 @@ class CliShadowRecordTest(unittest.TestCase):
         from scipy.stats import norm
         from auto_router_pool import cli, linking
         population = {}
-        fields = list(cli.TASK_DIMENSIONS.values()) + list(
-            cli.CTC_OTHER_TASK.values())
+        fields = list(cli.TASK_DIMENSIONS.values()) + [
+            field for field, _, _, _ in cli.CTC_BENCHMARKS]
         for i in range(15):
             population[f"Model.{i}"] = {"max": {"tasks": {
                 f: float(50 + i) for f in fields}}}
         with tempfile.TemporaryDirectory() as home:
             Path(home, linking.EVIDENCE_FILENAME).write_text(json.dumps({
                 "boards": {"board-a": [float(v) for v in range(10, 100, 5)]},
-                "entries": [{"model": "model-0", "benchmark": "gpqa",
+                "entries": [{"model": "model-0", "benchmark": "hle",
                              "score": 80, "board_ref": "board-a"}]}))
             rows, labels, diagnostics = cli._ctc_shadow_input(
                 population, home, norm)
@@ -552,6 +552,50 @@ class CliShadowRecordTest(unittest.TestCase):
                              b"only line no newline")
             path.write_bytes(b"")
             self.assertEqual(cli._last_line_bytes(path), b"")
+
+
+class EidReparameterizationTest(unittest.TestCase):
+    def test_eid_matches_lavaan_marker_model(self):
+        with (FIXTURES / "ctc_reference_data.csv").open(newline="") as handle:
+            rows = [{k: float(v) for k, v in row.items()}
+                    for row in csv.DictReader(handle)]
+        traits = ("code", "science", "reasoning")
+        indicators = {
+            f"{t}_{m}": (t, "reference_benchmark" if m == "aa"
+                         else "other_benchmark")
+            for t in traits for m in ("aa", "other")
+        }
+        spec = fm.ctc_m1_spec(indicators, reference_method="reference_benchmark")
+        fit = fm.fit_factor_model(
+            rows, spec.model, cross_loadings=spec.cross_loadings,
+            fixed_correlations=spec.fixed_correlations)
+        eid = fm.eid_ctc_m1_reparameterization(fit, indicators)
+        by_pair = {(c["indicator"], c["factor"]): c
+                   for c in eid["coefficients"]}
+        for trait in traits:
+            ref = by_pair[(f"{trait}_aa", trait)]
+            self.assertEqual(ref["loading"], 1.0)
+            self.assertEqual(ref["intercept"], 0.0)
+            self.assertIsNone(ref["loading_se"])
+        self.assertAlmostEqual(eid["trait_variances"]["code"], 0.825, delta=0.01)
+        self.assertAlmostEqual(
+            eid["trait_variances"]["science"], 0.872, delta=0.01)
+        self.assertAlmostEqual(
+            eid["trait_variances"]["reasoning"], 0.724, delta=0.01)
+        self.assertAlmostEqual(
+            by_pair[("code_other", "code")]["loading"], 0.873, delta=0.01)
+        self.assertAlmostEqual(
+            by_pair[("science_other", "science")]["loading"], 0.857, delta=0.01)
+        self.assertAlmostEqual(
+            by_pair[("reasoning_other", "reasoning")]["loading"], 0.986,
+            delta=0.01)
+        self.assertAlmostEqual(
+            by_pair[("code_other", "code")]["intercept"], 0.069, delta=0.01)
+        # Standardized reference loading is reliability, not 1 by definition.
+        self.assertAlmostEqual(
+            by_pair[("code_aa", "code")]["standardized_loading"], 0.907,
+            delta=0.01)
+        self.assertIn("(Eid, 2000)", fm.eid_apa_table(eid))
 
 
 class EsemTest(unittest.TestCase):
