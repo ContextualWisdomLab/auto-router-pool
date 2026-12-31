@@ -415,6 +415,13 @@ CONSTRUCT_DIMENSIONS = {
     "spof-bench": "agentic",
     # multi-challenge maps to the instruction tier (multi-turn LLM evaluation).
     "multi-challenge": "instruction",
+    # longbench-v2 maps to a dedicated long-context tier dimension.
+    # Advisor decision (2026-12-31 KST): separate dimension, not forced into
+    # existing tier; measurement-construct consistency pre-check is performed
+    # (measured construct: multi-turn long-context comprehension vs. tier ladders'
+    # short-to-medium context reasoning). Percentile flows to LP via
+    # attach_linked_dimensions.
+    "longbench-v2": "long_context",
 }
 
 # A linked rung's effort. External boards rarely state the effort behind a

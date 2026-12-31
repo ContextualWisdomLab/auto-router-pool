@@ -357,8 +357,8 @@ class NewBenchmarkEvidenceTest(unittest.TestCase):
         self.assertNotIn("instruction", dims.get("m3", {}))
 
     def test_new_constructs_attach_flow(self):
-        # spof-bench and multi-challenge admit a rung via attach_linked_dimensions;
-        # longbench-v2 does not.
+        # spof-bench, multi-challenge, and longbench-v2 all admit a rung via
+        # attach_linked_dimensions (Advisor decision 2026-12-31 KST: option A).
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "evidence.json"
             path.write_text(json.dumps({
@@ -384,8 +384,8 @@ class NewBenchmarkEvidenceTest(unittest.TestCase):
             self.assertIn("m1", attached)
             # multi-challenge→instruction rung admitted
             self.assertIn("m2", attached)
-            # longbench-v2 evidence-only rung NOT admitted
-            self.assertNotIn("m3", attached)
+            # longbench-v2→long_context rung admitted (Advisor decision 2026-12-31 KST)
+            self.assertIn("m3", attached)
 
     def test_evidence_file_loads_new_boards(self):
         path = (Path(__file__).resolve().parents[1]
