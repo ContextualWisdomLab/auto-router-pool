@@ -385,19 +385,22 @@ class PartialTierFillTest(unittest.TestCase):
                 },
             }
 
-        inventory = contracts.inventory([eye("eye-a"), eye("eye-b"), {
-            "model_name": "plain",
-            "model_info": {"id": "plain-1", "mode": "chat"},
-        }])
+        inventory = contracts.inventory([
+            eye("__advisor_eye"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
+                "model_name": "plain",
+                "model_info": {"id": "plain-1", "mode": "chat"},
+            },
+        ])
         gaps = []
         filled = tiers.fill_missing_tiers(
             {"auto": {}}, self.assigned(),
             unavailable={"eye-a", "eye-b"},
             evidence=inventory, gaps=gaps,
+            quota={"eye-b": float("inf")},
         )
         self.assertEqual(
             [model for model, _ in filled["auto"][tiers.T_VISION]],
-            ["eye-a", "eye-b"],
+            ["eye-a", "eye-c"],
         )
         self.assertTrue(any(
             item["tier"] == tiers.T_VISION

@@ -2057,7 +2057,7 @@ def _cheapest_partial_fill(candidates, assigned, role, cap, admit,
 
 
 def _vision_fill(router, tier, existing, evidence, effort_support,
-                 candidates=None):
+                 candidates=None, quota=None):
     """Declared-vision members that give a vision tier a fallback (#276).
 
     An image request cannot fall through to a text tier, so a vision tier
@@ -2076,7 +2076,13 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
     have = {model for model, _ in existing}
     pool = []
     for model in evidence:
-        if model in have:
+        # Internal advisor groups (__advisor_*) are operator-pinned, not
+        # tier members; the first live fill picked them alphabetically at
+        # unmeasured cost while their quota was exhausted (#276). A
+        # quota-banned group likewise cannot answer the fallback.
+        if model in have or model.startswith("__"):
+            continue
+        if quota_banned(model, quota):
             continue
         if contracts.verdict(contract, evidence.get(model)):
             continue
@@ -2094,10 +2100,10 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
             if entry and entry[0] is not None:
                 cost = float(entry[0])
                 break
-        pool.append((cost, model, effort))
+        pool.append((cost == float("inf"), cost, model, effort))
     pool.sort()
     entries = list(existing)
-    for _cost, model, effort in pool:
+    for _unmeasured, _cost, model, effort in pool:
         if len(entries) >= 2:
             break
         entries.append((model, effort))
@@ -2106,7 +2112,7 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
 
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                        evidence=None, gaps=None, withheld=(),
-                       effort_support=None, candidates=None) -> dict:
+                       effort_support=None, candidates=None, quota=None) -> dict:
     """Publish a partial plan for tiers the measurements could not fill.
 
     A tier whose construct floor cannot be certified this tick used to be
@@ -2159,7 +2165,7 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                 # chat probe that just timed out.
                 entries = _vision_fill(
                     router, tier, existing, evidence, effort_support,
-                    candidates,
+                    candidates, quota=quota,
                 )
                 if len(entries) > len(existing):
                     tier_map[tier] = entries

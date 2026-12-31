@@ -4319,7 +4319,7 @@ def _run_locked(args, settings: Settings) -> int:
         evidence=capability_evidence, gaps=tier_gaps,
         withheld=redundancy_withheld,
         effort_support=effort_supports(rows),
-        candidates=fill_candidates,
+        candidates=fill_candidates, quota=quota,
     )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
