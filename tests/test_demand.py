@@ -220,5 +220,23 @@ class FallbackReserveTest(unittest.TestCase):
                            scarcity(plain, now=now))
 
 
+    def test_parse_status_ignores_announced_at_fallback(self):
+        """Verify announced_at is not used as fallback; only effective_at counts."""
+        from auto_router_pool.claude_resets import parse_status as parse_cr
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).timestamp()
+
+        # Payload with only announced_at (should NOT use it as fallback)
+        payload = {'data': {'announced_reset': {'announced_at': '2026-12-31T23:00:00Z'}}}
+        result = parse_cr(payload, now)
+        self.assertIsNone(result.get('scheduled_for'), 'announced_at must not be used as fallback')
+
+        # Payload with effective_at only (should use it)
+        payload2 = {'data': {'announced_reset': {'effective_at': '2027-01-01T00:00:00Z'}}}
+        result2 = parse_cr(payload2, now)
+        self.assertEqual(result2['scheduled_for'], codex_resets._epoch(payload2['data']['announced_reset']['effective_at']))
+
+
 if __name__ == "__main__":
     unittest.main()
+
