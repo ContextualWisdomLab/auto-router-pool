@@ -137,6 +137,13 @@ class ScrapingAndPlaywrightPromptTest(unittest.TestCase):
                     if tier not in names:
                         self.assertNotIn(tier, prompt, (names, tier))
 
+    def test_definitions_fit_the_gateway_description_limit(self):
+        # The gateway rejects a tier_definitions description over 500
+        # characters at write time (live rejection 2026-12-31, #286), so a
+        # definition that outgrows it silently stops every publication.
+        for tier, description in tiers.AUTO_DEFINITIONS.items():
+            self.assertLessEqual(len(description), 500, tier)
+
     def test_software_concerns_stay_out_of_the_prompt(self):
         contract_text = tiers.AUTO_PROMPT + "".join(
             tiers.AUTO_DEFINITIONS.values()) + "".join(
