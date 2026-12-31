@@ -543,9 +543,11 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
     if failed is not None:
         from .tiers import escalation_path
         if not escalation_path(published, failed):
-            _PROMPT_ESCALATION = ""
-    present = set(published)
-    steps = []
+            escalation_clause = ""
+        else:
+            escalation_clause = _PROMPT_ESCALATION
+    else:
+        escalation_clause = _PROMPT_ESCALATION
     present = set(published)
     steps = []
     if T_VISION in present:
@@ -587,7 +589,7 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
             )
         else:
             catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
-    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL + _PROMPT_ESCALATION).strip()
+    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL + escalation_clause).strip()
 
 
 # The prompt for the full taxonomy. A router's own prompt is derived from the
