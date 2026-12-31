@@ -470,6 +470,7 @@ class PlanTest(unittest.TestCase):
         changes = apply.plan(rows, {"auto": tier_map}, "small")
         self.assertEqual(len(changes), 1)
         self.assertTrue(changes[0]["config"]["modality_routing"])
+        self.assertTrue(changes[0]["config"]["modality_pin_override"])
         self.assertEqual(changes[0]["model_info"]["supports_vision"], True)
         # input_modalities is absent from the live router row, so it is
         # not written: a field with no rollback removal must not refuse

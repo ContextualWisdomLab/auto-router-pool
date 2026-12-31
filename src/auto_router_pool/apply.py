@@ -743,11 +743,17 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         vision_published = any(
             (tier_contract(name, tier) or {}).get("vision") for tier in tiers
         )
-        modality_changed = vision_published and config.get(
-            "modality_routing"
-        ) is not True
+        modality_changed = vision_published and (
+            config.get("modality_routing") is not True
+            or config.get("modality_pin_override") is not True
+        )
         if vision_published:
             config["modality_routing"] = True
+            # Without the pin, the text classifier overrides modality
+            # routing and an image request lands on a text tier member
+            # (2026-12-31: k-exaone_v2.5, cooldown 429) even though a
+            # vision tier is published (#276).
+            config["modality_pin_override"] = True
         params_changed = (
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs

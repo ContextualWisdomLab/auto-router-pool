@@ -386,7 +386,7 @@ class PartialTierFillTest(unittest.TestCase):
             }
 
         inventory = contracts.inventory([
-            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
+            eye("__advisor_eye"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
                 "model_name": "plain",
                 "model_info": {"id": "plain-1", "mode": "chat"},
             },
@@ -396,7 +396,7 @@ class PartialTierFillTest(unittest.TestCase):
             {"auto": {}}, self.assigned(),
             unavailable={"eye-a", "eye-b"},
             evidence=inventory, gaps=gaps,
-            quota={"eye-b": float("inf")},
+            quota={"eye-b": float("inf")}, aliases={"alias-eye"},
         )
         self.assertEqual(
             [model for model, _ in filled["auto"][tiers.T_VISION]],

@@ -2009,7 +2009,7 @@ def _cheapest_partial_fill(candidates, assigned, role, cap, admit,
 
 
 def _vision_fill(router, tier, existing, evidence, effort_support,
-                 candidates=None, quota=None):
+                 candidates=None, quota=None, aliases=()):
     """Declared-vision members that give a vision tier a fallback (#276).
 
     An image request cannot fall through to a text tier, so a vision tier
@@ -2030,12 +2030,9 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
     for model in evidence:
         # Internal advisor groups (__advisor_*) are operator-pinned, not
         # tier members; the first live fill picked them alphabetically at
-        # unmeasured cost while their quota was exhausted (#276). Routers
-        # declare vision too once supports_vision is published, and the
-        # next fill picked auto itself, which the gateway rejected with
-        # HTTP 400 and rolled the whole write back. A quota-banned group
-        # likewise cannot answer the fallback.
-        if model in have or model.startswith("__") or model in ROUTERS:
+        # unmeasured cost while their quota was exhausted (#276). A
+        # quota-banned group likewise cannot answer the fallback.
+        if model in have or model.startswith("__"):
             continue
         if quota_banned(model, quota):
             continue
@@ -2067,7 +2064,7 @@ def _vision_fill(router, tier, existing, evidence, effort_support,
 
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                        evidence=None, gaps=None, withheld=(),
-                       effort_support=None, candidates=None, quota=None) -> dict:
+                       effort_support=None, candidates=None, quota=None, aliases=()) -> dict:
     """Publish a partial plan for tiers the measurements could not fill.
 
     A tier whose construct floor cannot be certified this tick used to be
@@ -2120,7 +2117,7 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                 # chat probe that just timed out.
                 entries = _vision_fill(
                     router, tier, existing, evidence, effort_support,
-                    candidates, quota=quota,
+                    candidates, quota=quota, aliases=aliases,
                 )
                 if len(entries) > len(existing):
                     tier_map[tier] = entries
