@@ -376,7 +376,7 @@ class NewBenchmarkEvidenceTest(unittest.TestCase):
                 ]}))
             linked = linking.load_external_evidence(
                 path, [float(i) for i in range(0, 61, 6)])
-            dims = linking.linked_dimensions(linked)
+            linking.linked_dimensions(linked)
             # attach expects {model: {dimension: percentile}}
             attached = linking.attach_linked_dimensions({}, linked,
                 {"m1": (1.0, 2.0), "m2": (3.0, 4.0), "m3": (5.0, 6.0)})

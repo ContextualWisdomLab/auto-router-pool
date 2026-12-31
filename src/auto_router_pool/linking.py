@@ -400,10 +400,9 @@ def merge_evidence(direct: dict[str, dict],
 # Construct -> tier dimension name (tiers.TASK_DIMENSIONS). The planner's
 # task ladders carry equated percentiles per dimension; a linked external
 # benchmark enters the same ladder at its board percentile, which is the
-# equipercentile coordinate. Constructs that have a real measurement mapping
-# to an existing dimension are admitted into tier ladders via
-# attach_linked_dimensions; others carry evidence-only records and are
-# never touched by tier-allocation programs.
+# equipercentile coordinate. Constructs mapped here are admitted into tier
+# ladders via attach_linked_dimensions and do compete in tier allocation;
+# unmapped constructs carry evidence-only records and are never touched.
 CONSTRUCT_DIMENSIONS = {
     "coding": "code",
     "agentic": "agentic",
