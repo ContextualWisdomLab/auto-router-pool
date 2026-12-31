@@ -3654,3 +3654,36 @@ class RefreshLockWaitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoutingResultTest(unittest.TestCase):
+    """#296: per-router verdicts, partial failure named, never success."""
+
+    def test_partial_names_failed_and_keeps_proven(self):
+        result, failed, proven = cli.routing_result({
+            "ok": False, "status": "partial",
+            "ok_routers": ["auto"],
+            "failed_routers": [{"router": "auto-advisor", "reason": "unavailable_429"}],
+            "routers": [
+                {"router": "auto", "ok": True, "reason": "tier"},
+                {"router": "auto-advisor", "ok": False, "reason": "unavailable_429"},
+            ],
+        })
+        self.assertEqual(result, "routing_partial_failed")
+        self.assertEqual(proven, ["auto"])
+        self.assertEqual(failed, [{"router": "auto-advisor", "reason": "unavailable_429"}])
+
+    def test_all_failed_is_routing_failed(self):
+        result, failed, proven = cli.routing_result({
+            "ok": False, "status": "failed", "ok_routers": [],
+            "failed_routers": [{"router": "auto", "reason": "unavailable_429"}],
+            "routers": [{"router": "auto", "ok": False, "reason": "unavailable_429"}],
+        })
+        self.assertEqual((result, proven), ("routing_failed", []))
+        self.assertEqual(len(failed), 1)
+
+    def test_all_passed_has_no_failure_result(self):
+        result, failed, proven = cli.routing_result(
+            {"ok": True, "status": "ok", "ok_routers": ["auto"], "failed_routers": []}
+        )
+        self.assertEqual((result, failed, proven), (None, [], ["auto"]))
