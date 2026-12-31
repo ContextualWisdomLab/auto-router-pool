@@ -67,6 +67,23 @@ CONSTRUCTS = {
     "lcr": "instruction",
     "mmmuPro": "science",
     "gdpval": "knowledge",
+    # Registered 2026-12-31 from live leaderboards; every value and its board
+    # distribution was verified against the cited source the day it was added.
+    # - spof-bench: SPOF-Bench v0.7 Core Base-64 (arXiv:2612.46406,
+    #   https://spof-bench.uairi.org/models): tool-calling agents under a
+    #   matched probe budget uncover and manage hidden single points of
+    #   failure -- multi-round agentic operations, the same construct family
+    #   as terminal-bench and tau2. Backup Selectivity (pp) is the board metric.
+    # - ifeval: instruction following, Open LLM Leaderboard v2 frozen board
+    #   (https://huggingface.co/datasets/open-llm-leaderboard/contents).
+    # - mmlu-pro: broad knowledge, same HF v2 board.
+    # - bbh: multi-step reasoning, same HF v2 board.
+    # Each maps onto an existing construct via CONSTRUCT_DIMENSIONS; none
+    # introduces a new dimension or merges existing ones.
+    "spof-bench": "agentic",
+    "ifeval": "instruction",
+    "mmlu-pro": "knowledge",
+    "bbh": "reasoning",
 }
 
 EVIDENCE_FILENAME = "auto-pool-benchmark-evidence.json"
