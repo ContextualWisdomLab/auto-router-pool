@@ -400,8 +400,10 @@ def merge_evidence(direct: dict[str, dict],
 # Construct -> tier dimension name (tiers.TASK_DIMENSIONS). The planner's
 # task ladders carry equated percentiles per dimension; a linked external
 # benchmark enters the same ladder at its board percentile, which is the
-# equipercentile coordinate itself. Coding is the one construct whose
-# dimension name differs; knowledge is the gdpval dimension.
+# equipercentile coordinate. Constructs that have a real measurement mapping
+# to an existing dimension are admitted into tier ladders via
+# attach_linked_dimensions; others carry evidence-only records and are
+# never touched by tier-allocation programs.
 CONSTRUCT_DIMENSIONS = {
     "coding": "code",
     "agentic": "agentic",
@@ -409,6 +411,11 @@ CONSTRUCT_DIMENSIONS = {
     "reasoning": "reasoning",
     "instruction": "instruction",
     "knowledge": "knowledge",
+    # New benchmark constructions added for the 2026-12-30 KST evidence expansion.
+    # spof-bench maps to the agentic tier (tool-calling sequential risk agents).
+    "spof-bench": "agentic",
+    # multi-challenge maps to the instruction tier (multi-turn LLM evaluation).
+    "multi-challenge": "instruction",
 }
 
 # A linked rung's effort. External boards rarely state the effort behind a

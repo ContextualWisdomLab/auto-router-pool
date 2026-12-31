@@ -321,24 +321,71 @@ class NewBenchmarkEvidenceTest(unittest.TestCase):
         self.assertEqual(entries[1]["board_size"], len(board_b))
         self.assertNotEqual(entries[0]["percentile"], entries[1]["percentile"])
 
-    def test_new_constructs_are_evidence_only(self):
-        # spof-bench, longbench-v2 and multi-challenge are declared
-        # constructs but are not mapped to CONSTRUCT_DIMENSIONS, so linked
-        # entries carry no tier dimension and attach_linked_dimensions
-        # admits no rung into the tier ladders.
-        board = [float(i) for i in range(0, 101, 10)]
+    def test_constructs_map_to_dimensions(self):
+        # spof-bench and multi-challenge map to agentic/instruction and
+        # linked_dimensions yields their percentile in those dimensions;
+        # longbench-v2 is evidence-only and yields no dimension.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "evidence.json"
-            path.write_text(json.dumps({"entries": [
-                {"model": "m1", "benchmark": "spof-bench", "score": 50,
-                 "reporter": "third_party", "source": "x", "board": board},
-            ]}))
+            path.write_text(json.dumps({
+                "boards": {
+                    "agentic-test": [10.0, 30.0, 50.0, 70.0, 90.0],
+                    "instruction-test": [20.0, 40.0, 60.0, 80.0, 100.0],
+                },
+                "entries": [
+                    {"model": "m1", "benchmark": "spof-bench", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "agentic-test"},
+                    {"model": "m2", "benchmark": "multi-challenge", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "instruction-test"},
+                    {"model": "m3", "benchmark": "longbench-v2", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "agentic-test"},
+                ]}))
             linked = linking.load_external_evidence(
                 path, [float(i) for i in range(0, 61, 6)])
+        # spof-bench→agentic has a percentile in the agentic dimension
         self.assertIn("m1", linked)
-        self.assertEqual(linking.linked_dimensions(linked), {})
-        attached = linking.attach_linked_dimensions({}, linked, {"m1": (1.0, 2.0)})
-        self.assertEqual(attached, {})
+        dims = linking.linked_dimensions(linked)
+        self.assertIn("agentic", dims.get("m1", {}))
+        # linked_dimensions returns a single float percentile per dimension
+        self.assertIsInstance(dims["m1"]["agentic"], float)
+        self.assertIn("m2", linked)
+        self.assertIn("instruction", dims.get("m2", {}))
+        self.assertIsInstance(dims["m2"]["instruction"], float)
+        # longbench-v2→evidence-only: no dimension key
+        self.assertIn("m3", linked)
+        self.assertNotIn("agentic", dims.get("m3", {}))
+        self.assertNotIn("instruction", dims.get("m3", {}))
+
+    def test_new_constructs_attach_flow(self):
+        # spof-bench and multi-challenge admit a rung via attach_linked_dimensions;
+        # longbench-v2 does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({
+                "boards": {
+                    "agentic-test": [10.0, 30.0, 50.0, 70.0, 90.0],
+                    "instruction-test": [20.0, 40.0, 60.0, 80.0, 100.0],
+                },
+                "entries": [
+                    {"model": "m1", "benchmark": "spof-bench", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "agentic-test"},
+                    {"model": "m2", "benchmark": "multi-challenge", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "instruction-test"},
+                    {"model": "m3", "benchmark": "longbench-v2", "score": 50,
+                     "reporter": "maker", "source": "x", "board_ref": "agentic-test"},
+                ]}))
+            linked = linking.load_external_evidence(
+                path, [float(i) for i in range(0, 61, 6)])
+            dims = linking.linked_dimensions(linked)
+            # attach expects {model: {dimension: percentile}}
+            attached = linking.attach_linked_dimensions({}, linked,
+                {"m1": (1.0, 2.0), "m2": (3.0, 4.0), "m3": (5.0, 6.0)})
+            # spof-bench→agentic rung admitted
+            self.assertIn("m1", attached)
+            # multi-challenge→instruction rung admitted
+            self.assertIn("m2", attached)
+            # longbench-v2 evidence-only rung NOT admitted
+            self.assertNotIn("m3", attached)
 
     def test_evidence_file_loads_new_boards(self):
         path = (Path(__file__).resolve().parents[1]
@@ -357,3 +404,6 @@ class NewBenchmarkEvidenceTest(unittest.TestCase):
                  if e["benchmark"] == "multi-challenge"]
         self.assertEqual(len(multi), 1)
         self.assertEqual(multi[0]["board_size"], 90)
+        # Verify spof-bench→agentic dimension is linked
+        dims = linking.linked_dimensions(linked)
+        self.assertIn("agentic", dims.get("qwen4-max", {}))
