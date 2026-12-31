@@ -178,19 +178,33 @@ def _input_status(info: dict) -> str:
     ``supports_vision`` reads, so it must not leave the deployment
     ``input_unknown`` in the vision verdict.
     """
-    if CHAT not in _endpoints(info):
+    operations = _endpoints(info)
+    if CHAT not in operations:
         return UNSUPPORTED
-    parameters: set[str] = set()
-    for key in ("input_modalities", "supported_parameters",
-                "supported_openai_params"):
+
+    def tokens(key: str) -> set[str]:
         stated = info.get(key)
         if isinstance(stated, str):
-            parameters.add(stated.strip().lower())
-        elif isinstance(stated, (list, tuple, set)):
-            parameters.update(
-                str(item).strip().lower() for item in stated if item
-            )
-    if "image" in parameters:
+            return {stated.strip().lower()} if stated.strip() else set()
+        if isinstance(stated, (list, tuple, set)):
+            return {str(item).strip().lower() for item in stated if item}
+        return set()
+
+    if "image" in tokens("input_modalities"):
+        return SUPPORTED
+    # A bare ``image`` in supported_parameters is secondary evidence only:
+    # on a deployment that also serves image generation or edit, the same
+    # token names that operation's input, not a vision input. Mirror
+    # ``supports_vision`` so the two verdicts cannot disagree.
+    if (
+        IMAGES in operations
+        or IMAGE_ENDPOINTS & tokens("supported_endpoints")
+        or str(info.get("mode") or "").strip().lower() in IMAGE_MODES
+    ):
+        return UNKNOWN
+    if "image" in tokens("supported_parameters") | tokens(
+        "supported_openai_params"
+    ):
         return SUPPORTED
     return UNKNOWN
 
@@ -239,8 +253,15 @@ def supports_vision(info: dict) -> bool:
     rather than a vision input.
     """
     def tokens(key: str) -> set[str]:
-        """Normalised lower-cased items from one list-valued metadata field."""
+        """Normalised lower-cased items from one metadata field.
+
+        A scalar string is one token, the same reading ``_input_status``
+        gives it: ``input_modalities: "image"`` is explicit image-input
+        evidence, not a missing field.
+        """
         values = info.get(key)
+        if isinstance(values, str):
+            return {values.strip().lower()} if values.strip() else set()
         if not isinstance(values, (list, tuple, set)):
             return set()
         return {str(item).strip().lower() for item in values if item}

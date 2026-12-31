@@ -140,7 +140,15 @@ class GatewayTaskTest(unittest.TestCase):
                 "holder finished before the sibling entered; lock release "
                 "during the long task was not proven")
         finally:
-            holder.wait(timeout=30)
+            # A failed assertion must not leave the holder running with
+            # the lock; terminate first, then reap.
+            if holder.poll() is None:
+                holder.terminate()
+            try:
+                holder.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(timeout=30)
 
     def test_skipped_wait_names_the_lock_holder(self):
         # Exercise the production lock_holder() itself, extracted verbatim

@@ -403,6 +403,7 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
     # window (tallied before dead deployments are removed), because a fully
     # spent provider never logs a success.
     per_deployment: dict[str, dict] = {}
+    per_deployment_originals: dict[str, dict] = {}
     if quota_evidence:
         info = client.get("/model/info")
         rows = info.get("data") if isinstance(info, dict) else None
@@ -419,6 +420,9 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
                     deployment_changes[key] = value
             if deployment_changes:
                 per_deployment[identifier] = deployment_changes
+                per_deployment_originals[identifier] = {
+                    key: info_row.get(key) for key in deployment_changes
+                }
     report = {
         "days": days,
         "excluded_blocked": len(blocked),
@@ -437,29 +441,62 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         report["quota_evidence_error"] = quota_error
     # ``insufficient_samples`` skips the router-wide settings, whose evidence
     # is the traffic sample. The per-deployment quota patch rests on the
-    # separate failure-only read, so a quiet window must not block it.
-    if not apply or not (changes or per_deployment) or (
-        proposal["skipped"] and not per_deployment
-    ):
+    # separate failure-only read, so a quiet window must not block it -- and
+    # must not let the router-wide write through beside it either.
+    router_changes = {} if proposal["skipped"] else changes
+    if not apply or not (router_changes or per_deployment):
         report["applied"] = False
         return report
-    if changes:
-        written = client.post("/config/update", {"router_settings": changes})
+
+    written_router = False
+    applied_per_deployment: dict[str, dict] = {}
+
+    def rollback() -> bool:
+        """Undo every write already made; True when nothing is left applied."""
+        ok = True
+        for identifier in applied_per_deployment:
+            result = client.patch(
+                f"/model/{identifier}/update",
+                {"model_info": dict(per_deployment_originals[identifier])},
+            ) or {}
+            if result.get("error_status") is not None:
+                ok = False
+        if written_router:
+            restore = {key: current.get(key) for key in router_changes}
+            result = client.post(
+                "/config/update", {"router_settings": restore}
+            ) or {}
+            if result.get("error_status") is not None:
+                ok = False
+        return ok
+
+    def fail(**fields) -> dict:
+        # A later failure must not report applied=false over writes that
+        # already took effect: roll them back, and only claim nothing was
+        # applied when the rollback itself succeeded.
+        rolled_back = rollback()
+        report.update(applied=not rolled_back, rolled_back=rolled_back,
+                      **fields)
+        return report
+
+    if router_changes:
+        written = client.post(
+            "/config/update", {"router_settings": router_changes}
+        )
         if written.get("error_status") is not None:
             report.update(applied=False, error="update_failed",
                           status=written["error_status"])
             return report
-    applied_per_deployment = {}
+        written_router = True
     for identifier, deployment_changes in per_deployment.items():
         result = client.patch(
             f"/model/{identifier}/update",
             {"model_info": dict(deployment_changes)},
         ) or {}
         if result.get("error_status") is not None:
-            report.update(applied=False, error="update_failed",
-                          status=result["error_status"],
-                          failed_deployment=identifier)
-            return report
+            return fail(error="update_failed",
+                        status=result["error_status"],
+                        failed_deployment=identifier)
         applied_per_deployment[identifier] = deployment_changes
     if applied_per_deployment:
         after = client.get("/model/info")
@@ -469,31 +506,23 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
             for row in rows or []
             if isinstance(row, dict)
         }
-        verified = {}
         missing = []
         for identifier, deployment_changes in applied_per_deployment.items():
             info_row = current_by_id.get(identifier) or {}
-            if all(info_row.get(key) == value
-                   for key, value in deployment_changes.items()):
-                verified[identifier] = deployment_changes
-            else:
+            if not all(info_row.get(key) == value
+                       for key, value in deployment_changes.items()):
                 missing.append(identifier)
-        applied_per_deployment = verified
         if missing:
-            report.update(applied=False, error="readback_mismatch",
-                          readback={"missing": missing})
-            return report
-    if changes:
+            return fail(error="readback_mismatch",
+                        readback={"missing": missing})
+    if router_changes:
         after_settings = client.get("/router/settings")
         if after_settings.get("error_status") is not None:
-            report.update(applied=False, error="readback_failed",
-                          status=after_settings["error_status"])
-            return report
+            return fail(error="readback_failed",
+                        status=after_settings["error_status"])
         values = after_settings.get("current_values") or after_settings
-        actual = {key: values.get(key) for key in changes}
-        if actual != changes:
-            report.update(applied=False, error="readback_mismatch",
-                          readback=actual)
-            return report
+        actual = {key: values.get(key) for key in router_changes}
+        if actual != router_changes:
+            return fail(error="readback_mismatch", readback=actual)
     report["applied"] = True
     return report
