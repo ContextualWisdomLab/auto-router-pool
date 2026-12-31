@@ -39,9 +39,8 @@ Three pieces, each measured, none a constant:
    - *promotion*: one tier step per failure, never re-selecting the
      failed (model, effort) combination;
    - *promotion width*: one tier per failure;
-   - *retry cap*: after at most 2 same-tier attempts, the request
-     escalates one tier up per the promotion-per-failure rule; the top
-     band failing again stays there.
+   - *retry cap*: two retries at the same tier, then the top published
+     tier. After the top tier is reached, further retries stay there.
 
 3. **Failure signal in the LP objective.** `assign.escalation_targets`
    reads the measured ladder and, for every candidate rung, finds the

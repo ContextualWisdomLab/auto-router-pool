@@ -635,6 +635,23 @@ class ExpectedWithEscalationTest(unittest.TestCase):
         # conflated padding would have charged 2.0 + 0.5 * 2.0 = 3.0.
         self.assertEqual(target.expected(), [2.0, 0.0])
 
+    def test_short_escalation_column_with_explicit_zero(self):
+        # A short escalation_usd column [0.0] with two candidates: the
+        # first cell is an explicit 0.0 (free promoted band), the second
+        # is padded with the rung's own bill. The explicit 0.0 must NOT
+        # be treated as missing data.
+        target = goal(
+            names=["free", "paid"],
+            in_usd=[0.0, 2.0],
+            out_usd=[0.0, 2.0],
+            success=[0.5, 0.5],
+            dims={"intel": [40.0, 60.0]},
+            escalation_usd=[0.0],
+        )
+        # free: 0.0 own bill + 0.5 failure share * 0.0 target = 0.0.
+        # paid: 4.0 own bill + 0.5 failure share * 4.0 padded target = 6.0.
+        self.assertEqual(target.expected(), [0.0, 6.0])
+
 
 class EscalationTargetSelectionTest(unittest.TestCase):
     """``assign.escalation_targets`` reads the measured ladder, not an order."""

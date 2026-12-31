@@ -538,7 +538,7 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
             if any(vector[d] < own[d] for d in dimensions):
                 continue
             if not any(
-                vector[d] > own[d] + float(resolutions.get(d, 0.0))
+                vector[d] >= own[d] + float(resolutions.get(d, 0.0))
                 for d in dimensions
             ):
                 continue
@@ -553,9 +553,14 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
 
 
 def _rung_vector(rung: dict, dimensions: tuple) -> dict:
-    """The rung's finite coordinates on the given constructs, missing as 0.0."""
-    dims = rung.get("dims") or {}
-    return {d: float(dims.get(d) or 0.0) for d in dimensions}
+    """The rung's finite coordinates on the given constructs, missing as 0.0.
+
+    Uses `_scores(rung)` so that rungs with only an aggregate ``index``
+    (and no per-construct ``dims``) are included via the ``intel``
+    coordinate.
+    """
+    scores = _scores(rung)
+    return {d: float(scores.get(d) or 0.0) for d in dimensions}
 
 
 def _mixture_over(rungs: list[dict], floor: float, mix=None) -> list[tuple] | None:
@@ -1427,7 +1432,7 @@ def roles(ladders: dict, previous: dict | None = None,
             "escalation_usd": escalation_targets(
                 candidates,
                 tuple(floors),
-                dimensional_resolution(ladders, tuple(floors)),
+                dimensional_resolution(selectable_ladders or ladders, tuple(floors)),
                 mix=mix,
                 unavailable={name for name, rung in candidates
                               if name in unavailable or name in excluded or name in unproven
