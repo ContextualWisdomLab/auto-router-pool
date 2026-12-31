@@ -274,13 +274,19 @@ def _anchor_blocking(reasons) -> list[str]:
     candidate. Withholding the whole tier because the *anchor* lacks a verified
     tool call removed every compatible, measured candidate from routing.
 
+    A vision-input gap is the same shape (#276): the anchor's measured
+    multimodal coordinate still sets the vision tier's floor, and whether a
+    candidate deployment accepts an image is decided per candidate. The
+    live primary anchor declared no vision, so the vision tier was withheld
+    whole even though declared-vision candidates were measured.
+
     An output-family mismatch or missing deployment evidence is different: the
     anchor's score then belongs to a different scale (a video model's index
     cannot set a code tier's bar), so the tier has no sound anchor.
     """
     return [
         reason for reason in (reasons or [])
-        if not str(reason).startswith("tools_")
+        if not str(reason).startswith(("tools_", "vision_", "input_"))
     ]
 
 
@@ -963,6 +969,16 @@ def redundant(
         live_entries = [
             (model, effort) for model, effort in entries if unit_count(units, model) > 0
         ]
+        contract = tier_contract(router, tier) or {}
+        if contract.get("vision") and live_entries:
+            # An image-input tier is modality-bound the same way (#276):
+            # the text fallback tier cannot serve an image request, so a
+            # single live vision unit is still published instead of
+            # withholding the tier and rejecting the request outright.
+            # Dead entries stay out; a tier with no live unit is withheld
+            # by the counting rule below.
+            kept[tier] = live_entries
+            continue
         total = sum(unit_count(units, model) for model, _ in live_entries)
         if total >= policy.current().tier_min_units:
             kept[tier] = live_entries

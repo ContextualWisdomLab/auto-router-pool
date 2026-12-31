@@ -115,9 +115,11 @@ class OutputContractTest(unittest.TestCase):
                 inventory = contracts.inventory([
                     row("plain", "chat-1", mode="chat", supported_openai_params=["image"], **stated),
                 ])
+                # #276: the explicit declaration is now also an
+                # input_unsupported verdict, not only vision_unsupported.
                 self.assertEqual(
                     contracts.verdict(contracts.text(vision=True), inventory["plain"]),
-                    ["vision_unsupported:chat-1"],
+                    ["vision_unsupported:chat-1", "input_unsupported:chat-1"],
                 )
 
     def test_image_endpoint_parameter_is_not_vision_evidence(self):
@@ -181,7 +183,7 @@ class OutputContractTest(unittest.TestCase):
                     self.assertNotIn(tiers.T_VISION, built)
                     self.assertEqual(
                         gaps[0]["contract_rejected"][0]["reasons"],
-                        ["vision_unsupported:chat-1"],
+                        ["vision_unsupported:chat-1", "input_unsupported:chat-1"],
                     )
                 else:
                     self.assertEqual(built[tiers.T_VISION], [("m", "high")])
@@ -203,14 +205,16 @@ class OutputContractTest(unittest.TestCase):
         ])
         self.assertEqual(contracts.verdict(contracts.text(vision=True), inventory["vision"]), [])
 
-    def test_vision_contract_rejects_supports_vision_without_image_input(self):
-        # The production vision tier is contracts.text(vision=True); the older
-        # flag alone must not qualify a deployment for image-input work.
+    def test_vision_contract_accepts_declared_supports_vision(self):
+        # #276: supports_vision=True on a chat deployment is the declared
+        # image-input evidence the catalogue publishes; no registration
+        # path writes an image token, so requiring the token left the
+        # vision tier unpublished.
         inventory = contracts.inventory([
             row("vision", "chat-1", supports_vision=True),
         ])
         reasons = contracts.verdict(contracts.text(vision=True), inventory["vision"])
-        self.assertEqual(reasons, ["input_unknown:chat-1"])
+        self.assertEqual(reasons, [])
 
     def test_missing_input_evidence_is_unknown_not_a_pass(self):
         evidence = {"deployments": [{
@@ -509,6 +513,31 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertNotIn(tiers.T_CODE, built)
         self.assertEqual(gaps[0]["anchor"], "video")
         self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
+
+    def test_a_vision_gap_in_the_anchor_does_not_withhold_the_vision_tier(self):
+        # #276: the live primary anchor declared no vision, and the whole
+        # vision tier was withheld even though a declared-vision candidate
+        # was measured. The anchor's floor still applies; membership is
+        # judged per candidate.
+        ladders = {"eye": ladder(60.0), "plain": ladder(55.0)}
+        inventory = contracts.inventory([
+            row("eye", "eye-1", supports_vision=True),
+            row("plain", "plain-1"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_VISION: [("eye", "high")]},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "plain"},
+        )
+        self.assertIn(tiers.T_VISION, built)
+        self.assertEqual([model for model, _ in built[tiers.T_VISION]], ["eye"])
 
     def test_a_verified_unsupported_roundtrip_beats_the_model_card(self):
         inventory = contracts.inventory([
@@ -1056,8 +1085,8 @@ class ImageInputContractTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
         self.assertEqual(reasons, [], f"Expected no reasons, got {reasons}")
 
-    def test_supports_vision_alone_is_not_image_input(self):
-        """``supports_vision`` without an explicit token → ``input_unknown``."""
+    def test_supports_vision_alone_is_image_input(self):
+        """#276: declared ``supports_vision`` on chat is image-input evidence."""
         row_data = {
             "model_name": "test-vision-only",
             "model_info": {"id": "test-vision-only", "mode": "chat", "supports_vision": True},
@@ -1065,7 +1094,7 @@ class ImageInputContractTest(unittest.TestCase):
         inventory = contracts.inventory([row_data])
         rid = list(inventory.keys())[0]
         reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
-        self.assertIn("input_unknown:test-vision-only", reasons)
+        self.assertEqual(reasons, [])
 
     def test_image_input_unsupported_on_endpoint_mismatch(self):
         """No chat endpoint (image generation only) → ``input_unsupported``."""

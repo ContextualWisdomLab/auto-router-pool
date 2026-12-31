@@ -167,16 +167,19 @@ def _modalities(info: dict) -> set[str]:
 
 
 def _input_status(info: dict) -> str:
-    """Image-input support: explicit parameter evidence plus a chat endpoint.
+    """Image-input support: declared vision evidence plus a chat endpoint.
 
-    ``supports_vision`` alone is not sufficient proof; an explicit ``image``
-    token in ``input_modalities``, ``supported_parameters`` or
-    ``supported_openai_params`` is required, and only alongside a chat
-    endpoint. Endpoint mismatch is unsupported; a chat endpoint without
-    the explicit token is unknown. ``input_modalities`` naming only
-    ``image`` is still direct image-input evidence, the same evidence
-    ``supports_vision`` reads, so it must not leave the deployment
-    ``input_unknown`` in the vision verdict.
+    An explicit ``image`` token in ``input_modalities``,
+    ``supported_parameters`` or ``supported_openai_params`` is evidence, and
+    so is ``supports_vision is True`` on a chat deployment that names no
+    image generation or edit endpoint or mode. The flag is the declaration
+    the catalogue and LiteLLM's model map actually publish for these rows;
+    no registration path writes the token form, so requiring the token
+    alone left every declared-vision deployment ``input_unknown`` and the
+    vision tier unpublished (#276). An explicit ``supports_vision is
+    False`` or a declared input modality list without ``image`` outranks
+    the flag and any parameter token. Endpoint mismatch is unsupported; a
+    chat endpoint with no declaration at all is unknown.
     """
     operations = _endpoints(info)
     if CHAT not in operations:
@@ -190,7 +193,20 @@ def _input_status(info: dict) -> str:
             return {str(item).strip().lower() for item in stated if item}
         return set()
 
-    if "image" in tokens("input_modalities"):
+    if info.get("supports_vision") is False:
+        return UNSUPPORTED
+    declared_inputs = tokens("input_modalities")
+    if declared_inputs and "image" not in declared_inputs:
+        return UNSUPPORTED
+    if "image" in declared_inputs:
+        return SUPPORTED
+    if info.get("supports_vision") is True:
+        if (
+            IMAGES in operations
+            or IMAGE_ENDPOINTS & tokens("supported_endpoints")
+            or str(info.get("mode") or "").strip().lower() in IMAGE_MODES
+        ):
+            return UNSUPPORTED
         return SUPPORTED
     # A bare ``image`` in supported_parameters is secondary evidence only:
     # on a deployment that also serves image generation or edit, the same
@@ -416,9 +432,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
                 "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier),
             )
         if contract.get("input") == IMAGE or contract.get("vision") is True:
-            # A vision tier routes image input, so the older ``supports_vision``
-            # flag alone never qualifies a deployment: explicit image-input
-            # evidence is required, and a missing field is unknown, not a pass.
+            # A vision tier routes image input, so declared image-input
+            # evidence is required (``_input_status``): a missing declaration
+            # is unknown, not a pass, and an explicit no-vision declaration
+            # is unsupported even beside an image parameter token.
             item_input = item.get("input")
             if item_input == UNSUPPORTED:
                 reasons.append(f"input_unsupported:{identifier}")

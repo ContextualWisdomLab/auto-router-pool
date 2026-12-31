@@ -441,6 +441,49 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("litellm_params", changes[0])
         self.assertEqual(changes[0]["previous_max_input_tokens"], 500000)
 
+    def test_vision_tier_publishes_declaration_and_modality_routing(self):
+        # #276: a published vision tier must declare image input on the
+        # router row and route by modality, or clients cannot attach.
+        tier_map = {
+            tiers.T_SIMPLE: [("small", "low")],
+            tiers.T_VISION: [("eye", "medium")],
+        }
+        rows = [
+            router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}),
+            model("small", 131072),
+            model("eye", 131072, supports_vision=True),
+        ]
+        changes = apply.plan(rows, {"auto": tier_map}, "small")
+        self.assertEqual(len(changes), 1)
+        self.assertTrue(changes[0]["config"]["modality_routing"])
+        self.assertEqual(changes[0]["model_info"]["supports_vision"], True)
+        self.assertEqual(
+            changes[0]["model_info"]["input_modalities"], ["text", "image"]
+        )
+
+    def test_classifier_vision_only_for_a_vision_classifier(self):
+        # #276: image parts go to the classifier only when its own
+        # deployment declares vision; a text-only judge is left alone.
+        tier_map = {
+            tiers.T_SIMPLE: [("small", "low")],
+            tiers.T_VISION: [("eye", "medium")],
+        }
+        for classifier, expected in (
+            ("eye", {"enabled": True, "max_images": 10}),
+            ("small", None),
+        ):
+            with self.subTest(classifier=classifier):
+                rows = [
+                    router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}),
+                    model("small", 131072),
+                    model("eye", 131072, supports_vision=True),
+                ]
+                changes = apply.plan(
+                    rows, {"auto": tier_map}, "small", classifier=classifier
+                )
+                llm = changes[0]["config"]["classifier_llm_config"]
+                self.assertEqual(llm.get("vision"), expected)
+
     def test_matching_cap_is_unchanged(self):
         rows = [router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         self.assertEqual(apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small"), [])

@@ -17,7 +17,7 @@ from .pool import CHAT_MODES, decision_classifier, row_kind
 from . import contracts, policy
 from .tiers import (
     MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, contract_errors,
-    policies, publishable,
+    policies, publishable, tier_contract,
 )
 
 CLASSIFIER_TIMEOUT_MS = 30_000
@@ -253,6 +253,31 @@ def classifier_shape(config: dict) -> tuple[str, str]:
         )
         return DECISION_CLASSIFIER, deployment or ""
     return "llm", (config.get("classifier_llm_config") or {}).get("model") or ""
+
+
+def _classifier_vision(rows, model: str, vision_published: bool) -> dict | None:
+    """Classifier image settings for a router publishing a vision tier.
+
+    The classifier only receives images when one of its live deployments
+    declares vision; sending image parts to a text-only judge would fail
+    every classification, not just image requests. A text-only classifier
+    keeps its current settings and modality routing carries the image
+    request to the vision tier (#276).
+    """
+    if not vision_published:
+        return None
+    if any(
+        contracts.supports_vision(info)
+        for info in _live_model_infos(rows, model)
+    ):
+        return {"enabled": True, "max_images": 10}
+    return None
+
+
+def _classifier_vision_changed(rows, model: str, current: dict,
+                               vision_published: bool) -> bool:
+    desired = _classifier_vision(rows, model, vision_published)
+    return desired is not None and current.get("vision") != desired
 
 
 def _classifier_spec(classifier) -> dict | None:
@@ -710,11 +735,25 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         contract_changed = any(config.get(key) != value for key, value in contract.items())
         previous_config = row["litellm_params"]["complexity_router_config"]
         previous_compaction = previous_config.get("context_compaction")
+        # A published vision tier only serves image requests when the
+        # engine routes by modality and clients can see the declaration
+        # (#276): the live row carried modality_routing from a hand edit
+        # and no supports_vision at all, so nothing in the plan kept
+        # either true.
+        vision_published = any(
+            (tier_contract(name, tier) or {}).get("vision") for tier in tiers
+        )
+        modality_changed = vision_published and config.get(
+            "modality_routing"
+        ) is not True
+        if vision_published:
+            config["modality_routing"] = True
         params_changed = (
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
             or context_changed
+            or modality_changed
             or config.get("context_compaction") != previous_compaction
             # A retired or removed default is not an incumbent: the admissible
             # default replaces it even when nothing else about the router moved.
@@ -749,15 +788,24 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     or (current.get("max_output_tokens") or 0)
                     < CLASSIFIER_MAX_OUTPUT_TOKENS
                     or effort_changed
+                    or _classifier_vision_changed(
+                        rows, classifier["model"], current, vision_published
+                    )
                 )
         cap = context_cap(rows, tiers)
         out_cap = context_output_cap(rows, tiers)
+        info = row.get("model_info") or {}
+        declaration_changed = vision_published and (
+            info.get("supports_vision") is not True
+            or info.get("input_modalities") != ["text", "image"]
+        )
         cap_changed = (
             (cap is not None
-             and (row.get("model_info") or {}).get("max_input_tokens") != cap)
+             and info.get("max_input_tokens") != cap)
             or (out_cap is not None
-                and ((row.get("model_info") or {}).get("max_output_tokens") != out_cap
-                     or (row.get("model_info") or {}).get("max_tokens") != out_cap))
+                and (info.get("max_output_tokens") != out_cap
+                     or info.get("max_tokens") != out_cap))
+            or declaration_changed
         )
         if not params_changed and not cap_changed and not classifier_changed:
             continue
@@ -822,6 +870,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                         )
                     ):
                         current.pop("reasoning_effort", None)
+                    vision = _classifier_vision(
+                        rows, classifier["model"], vision_published
+                    )
+                    if vision is not None:
+                        current["vision"] = vision
                     config["classifier_type"] = "llm"
                     config["classifier_llm_config"] = current
                     # LiteLLM rejects opensource_classifier_config whenever
@@ -849,6 +902,12 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if out_cap is not None:
                 info["max_output_tokens"] = out_cap
                 info["max_tokens"] = out_cap
+            if vision_published:
+                # Clients decide whether an image may be attached from
+                # this declaration; a vision tier behind an undeclared
+                # router is unreachable from them (#276).
+                info["supports_vision"] = True
+                info["input_modalities"] = ["text", "image"]
             change["model_info"] = info
         changes.append(change)
     return changes

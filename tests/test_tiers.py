@@ -201,6 +201,30 @@ class RedundancyTest(unittest.TestCase):
         )
         self.assertEqual(list(kept), [tiers.T_IMAGE, "light"])
 
+    def test_a_vision_tier_with_one_live_unit_is_never_withheld(self):
+        # #276 negative test: the text fallback cannot serve an image
+        # request, so one live vision unit stays published; a vision tier
+        # whose only unit is dead is still withheld.
+        kept = tiers.redundant(
+            {
+                tiers.T_VISION: [("eye", "medium")],
+                tiers.T_CHAT: [("a", "low"), ("b", "low")],
+            },
+            {"eye": 1, "a": 1, "b": 1},
+        )
+        self.assertEqual(kept[tiers.T_VISION], [("eye", "medium")])
+        gaps = []
+        kept = tiers.redundant(
+            {
+                tiers.T_VISION: [("eye", "medium")],
+                tiers.T_CHAT: [("a", "low"), ("b", "low")],
+            },
+            {"eye": 0, "a": 1, "b": 1},
+            gaps,
+        )
+        self.assertNotIn(tiers.T_VISION, kept)
+        self.assertEqual(gaps[0]["tier"], tiers.T_VISION)
+
     def test_media_tiers_alone_do_not_withhold_every_text_tier(self):
         gaps = []
         plan = {
