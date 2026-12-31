@@ -470,6 +470,7 @@ class PlanTest(unittest.TestCase):
         changes = apply.plan(rows, {"auto": tier_map}, "small")
         self.assertEqual(len(changes), 1)
         self.assertTrue(changes[0]["config"]["modality_routing"])
+        self.assertTrue(changes[0]["config"]["modality_pin_override"])
         self.assertEqual(changes[0]["model_info"]["supports_vision"], True)
         # input_modalities is absent from the live router row, so it is
         # not written: a field with no rollback removal must not refuse
@@ -1606,7 +1607,8 @@ class ApplyTest(unittest.TestCase):
         def failing_second(path, body):
             calls.append((path, body))
             if len(calls) == 2:
-                return {"error_status": 400, "error_body": {"detail": "bad"}}
+                return {"error_status": 400, "error_body": {
+                    "detail": "Auto-router target 'auto' must be a configured model."}}
             return orig_patch(path, body)
 
         client.patch = failing_second
@@ -1618,10 +1620,36 @@ class ApplyTest(unittest.TestCase):
             },
             "small",
         )
-        with self.assertRaisesRegex(RuntimeError, "patch failed for auto-classify: error_400"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "patch failed for auto-classify: error_400: "
+            "Auto-router target 'auto' must be a configured model",
+        ):
             apply.apply(client, changes)
         # First router was rolled back to 500000; second failed before applying.
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+
+    def test_plan_refuses_router_tier_member(self):
+        # A router member rejects the whole gateway patch with HTTP 400;
+        # the plan refuses that router and still publishes the others.
+        rows = [
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto-classify", 500000, {"SIMPLE": [("small", "low")]}),
+            model("small", 131072),
+        ]
+        refused = {}
+        changes = apply.plan(
+            rows,
+            {
+                "auto": {tiers.T_VISION: [("auto", "medium")]},
+                "auto-classify": {"SIMPLE": [("small", "low")]},
+            },
+            "small",
+            refused=refused,
+        )
+        self.assertEqual(refused["auto"]["reason"], "router_tier_member")
+        self.assertEqual(refused["auto"]["members"], ["auto"])
+        self.assertNotIn("auto", [c["model_name"] for c in changes])
 
     def test_rollback_error_is_not_reported_as_restored(self):
         class RollbackRejectingClient(FakeClient):
@@ -2055,6 +2083,39 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertEqual(result["routers"][0]["tier"], "SIMPLE")
         self.assertEqual(client.posts[0][1]["model"], "auto")
         self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
+
+    def test_one_router_429_is_partial_and_keeps_the_other_verdict(self):
+        # #296 negative test: auto-advisor alone is rate-limited; auto's
+        # proven dispatch must survive and the failure must name its router.
+        class ByModel(RoutingClient):
+            def post(self, path, body, **kwargs):
+                self.posts.append((path, body))
+                if body["model"] == "auto-advisor":
+                    return {"error_status": 429}
+                return {"model": "budget", "choices": [{"finish_reason": "stop"}]}
+
+        rows = [live_router(self.TIERS), live_router(self.TIERS, name="auto-advisor")]
+        result = apply.routing_check(ByModel(rows, []))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["ok_routers"], ["auto"])
+        self.assertEqual(
+            result["failed_routers"],
+            [{"router": "auto-advisor", "reason": "unavailable_429"}],
+        )
+
+    def test_every_router_failing_is_failed_not_partial(self):
+        class AllDown(RoutingClient):
+            def post(self, path, body, **kwargs):
+                self.posts.append((path, body))
+                return {"error_status": 429}
+
+        rows = [live_router(self.TIERS), live_router(self.TIERS, name="auto-advisor")]
+        result = apply.routing_check(AllDown(rows, []))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["ok_routers"], [])
+        self.assertEqual(len(result["failed_routers"]), 2)
 
     def test_classifier_fallback_is_not_proof_of_successful_classification(self):
         """A tier member may answer even though the classifier failed its job."""

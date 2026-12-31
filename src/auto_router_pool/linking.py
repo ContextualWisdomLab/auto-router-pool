@@ -78,9 +78,14 @@ CONSTRUCTS = {
     #   (https://huggingface.co/datasets/open-llm-leaderboard/contents).
     # - mmlu-pro: broad knowledge, same HF v2 board.
     # - bbh: multi-step reasoning, same HF v2 board.
-    # Each maps onto an existing construct via CONSTRUCT_DIMENSIONS; none
-    # introduces a new dimension or merges existing ones.
+    # - longbench-v2: long-context comprehension (8k-2M word documents),
+    #   mapped to reasoning as a comprehension task over extended context.
+    # - multi-challenge: multi-turn instruction following and context retention.
+    # Each maps directly to an existing construct; none introduces a new
+    # dimension or merges existing ones.
     "spof-bench": "agentic",
+    "longbench-v2": "reasoning",
+    "multi-challenge": "instruction",
     "ifeval": "instruction",
     "mmlu-pro": "knowledge",
     "bbh": "reasoning",
@@ -409,8 +414,9 @@ def merge_evidence(direct: dict[str, dict],
 # Construct -> tier dimension name (tiers.TASK_DIMENSIONS). The planner's
 # task ladders carry equated percentiles per dimension; a linked external
 # benchmark enters the same ladder at its board percentile, which is the
-# equipercentile coordinate itself. Coding is the one construct whose
-# dimension name differs; knowledge is the gdpval dimension.
+# equipercentile coordinate. Constructs mapped here are admitted into tier
+# ladders via attach_linked_dimensions and do compete in tier allocation;
+# unmapped constructs carry evidence-only records and are never touched.
 CONSTRUCT_DIMENSIONS = {
     "coding": "code",
     "agentic": "agentic",

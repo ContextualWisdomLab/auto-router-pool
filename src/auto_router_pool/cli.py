@@ -566,6 +566,29 @@ def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     )
 
 
+def routing_result(routing: dict) -> tuple[str | None, list, list]:
+    """Judge a routing check per router (#296).
+
+    Returns ``(result, failed_routers, ok_routers)``. ``result`` is None when
+    every router passed, ``routing_partial_failed`` when some passed and some
+    failed, and ``routing_failed`` when none passed. Partial still fails the
+    tick: it names the failed routers without erasing the proven ones, and
+    it is never reported as success.
+    """
+    if "ok" not in routing or routing["ok"]:
+        return None, [], list(routing.get("ok_routers") or [])
+    entries = routing.get("routers") or []
+    failed = routing.get("failed_routers") or [
+        {"router": item.get("router"), "reason": item.get("reason")}
+        for item in entries if not item.get("ok")
+    ]
+    proven = routing.get("ok_routers") or [
+        item.get("router") for item in entries if item.get("ok")
+    ]
+    partial = routing.get("status") == "partial" or bool(proven and failed)
+    return ("routing_partial_failed" if partial else "routing_failed"), failed, proven
+
+
 def verification(litellm, rows: list[dict], catalog: dict | None = None) -> dict:
     """Live checks a plan cannot make: dispatch, tier integrity and settings."""
     routing = routing_check(litellm, routes=recent_routes(litellm), catalog=catalog)
@@ -4319,7 +4342,7 @@ def _run_locked(args, settings: Settings) -> int:
         evidence=capability_evidence, gaps=tier_gaps,
         withheld=redundancy_withheld,
         effort_support=effort_supports(rows),
-        candidates=fill_candidates, quota=quota,
+        candidates=fill_candidates, quota=quota, aliases=group_aliases,
     )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
@@ -5098,9 +5121,13 @@ def _run_locked(args, settings: Settings) -> int:
     # A route that was accepted but does not dispatch is not an applied tick:
     # the marker stays so the next run retries, and the exit code says so.
     routing = output.get("routing") or {}
-    routing_failed = "ok" in routing and not routing["ok"]
-    if routing_failed:
-        output["result"] = "routing_failed"
+    routing_verdict, failed_routers, ok_routers = routing_result(routing)
+    if routing_verdict:
+        # The pending marker and failing exit code below still apply:
+        # partial is not success, and the next tick re-checks every router.
+        output["routing_failed_routers"] = failed_routers
+        output["routing_ok_routers"] = ok_routers
+        output["result"] = routing_verdict
     if args.apply:
         try:
             tier_fallbacks = ensure_tier_fallbacks(
@@ -5122,7 +5149,9 @@ def _run_locked(args, settings: Settings) -> int:
         except (ValueError, RuntimeError) as error:
             output["tier_fallbacks"] = {"error": str(error)}
             output["result"] = "fallbacks_failed"
-    if output.get("result") in ("limits_failed", "routing_failed", "fallbacks_failed"):
+    if output.get("result") in (
+        "limits_failed", "routing_failed", "routing_partial_failed", "fallbacks_failed",
+    ):
         pending_path.touch()
     else:
         saved = save_state(
@@ -5148,7 +5177,8 @@ def _run_locked(args, settings: Settings) -> int:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
     return 1 if output.get("result") in (
-        "limits_failed", "routing_failed", "fallbacks_failed", "state_write_failed",
+        "limits_failed", "routing_failed", "routing_partial_failed",
+        "fallbacks_failed", "state_write_failed",
     ) else 0
 
 

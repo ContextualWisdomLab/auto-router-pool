@@ -597,6 +597,20 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if refused is not None:
                 _refuse(refused, name, "no_text_tier")
             continue
+        # A router is not a configured model the gateway accepts as a tier
+        # member: one such member rejects the whole patch with HTTP 400 and
+        # rolls every router in the batch back (2026-12-31, the vision fill
+        # picked auto itself). Refuse this router here so the rest publish.
+        router_members = sorted({
+            model for entries in tier_map.values() for model, _effort in entries
+            if model in ROUTERS or str(
+                ((by_name.get(model) or {}).get("litellm_params") or {}).get("model") or ""
+            ).startswith("auto_router/")
+        })
+        if router_members:
+            if refused is not None:
+                _refuse(refused, name, "router_tier_member", members=router_members)
+            continue
         if not default:
             # The default slot has no admissible solution this run, so the live
             # value is retained -- but only while it still satisfies the hard
@@ -743,11 +757,17 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         vision_published = any(
             (tier_contract(name, tier) or {}).get("vision") for tier in tiers
         )
-        modality_changed = vision_published and config.get(
-            "modality_routing"
-        ) is not True
+        modality_changed = vision_published and (
+            config.get("modality_routing") is not True
+            or config.get("modality_pin_override") is not True
+        )
         if vision_published:
             config["modality_routing"] = True
+            # Without the pin, the text classifier overrides modality
+            # routing and an image request lands on a text tier member
+            # (2026-12-31: k-exaone_v2.5, cooldown 429) even though a
+            # vision tier is published (#276).
+            config["modality_pin_override"] = True
         params_changed = (
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
@@ -1188,6 +1208,24 @@ def _matches(row: dict, body: dict, change: dict) -> bool:
     return True
 
 
+def _error_detail(result) -> str:
+    """The gateway's own rejection reason, kept in the failure report.
+
+    Discarding ``error_body`` left two refresh ticks reporting only
+    ``error_400`` while the body named the rejected tier member.
+    """
+    body = result.get("error_body") if isinstance(result, dict) else None
+    if isinstance(body, dict):
+        error = body.get("error")
+        detail = (
+            error.get("message") if isinstance(error, dict) else error
+        ) or body.get("detail") or body.get("message")
+    else:
+        detail = body
+    text = " ".join(str(detail or "").split())
+    return f": {text[:500]}" if text else ""
+
+
 def _patch_ok(result) -> bool:
     """Treat transport and gateway error payloads as failed writes."""
     return not (isinstance(result, dict) and result.get("error_status") is not None)
@@ -1333,7 +1371,10 @@ def apply(client, changes: list[dict], recovery_receipt=None,
         else:
             if _patch_ok(result):
                 continue
-            reason = f"forward patch failed: patch failed for {change['model_name']}: error_{result['error_status']}"
+            reason = (
+                f"forward patch failed: patch failed for {change['model_name']}: "
+                f"error_{result['error_status']}{_error_detail(result)}"
+            )
         # A lost response is not proof that the in-flight write failed.
         failed = _rollback(client, changes[:index + 1], recovery=True,
                            delays=delays, sleep=sleep)
@@ -1876,7 +1917,11 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     happens, ``routes`` (recent spend rows) shows a real request that already
     landed on a tier member, which is stronger evidence than one test call.
 
-    Returns ``{"ok": bool, "routers": [...]}``; a router is ``ok`` only when the
+    Returns ``{"ok": bool, "status": ..., "routers": [...]}`` where ``status``
+    is ``ok`` only when every router passed, ``partial`` when some passed and
+    some failed, and ``failed`` when none passed; ``ok`` stays the all-pass
+    verdict so a partial failure is never reported as success. A router is
+    ``ok`` only when the
     served group is one of its tier members (or its declared default model),
     and the gateway does not report a classifier failure. A classifier fallback
     can prove dispatch, but it cannot certify the classification path as healthy.
@@ -1884,7 +1929,8 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     info = client.get("/model/info")
     status = info.get("error_status") if isinstance(info, dict) else None
     if status is not None:
-        return {"ok": False, "error": f"model_info_{status}", "routers": []}
+        return {"ok": False, "status": "failed", "error": f"model_info_{status}",
+                "routers": [], "ok_routers": [], "failed_routers": []}
     rows = info.get("data") or []
     watched = set(router_names) or discover_router_names(rows)
     if not watched:
@@ -1949,8 +1995,25 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
             _route_one(client, row, names_of, routes, edges, families, deployment_kinds)
             for row in watched_rows
         ]
+    # Each router keeps its own verdict: one router's 429 must not erase
+    # another router's proven dispatch, and a partial failure must not be
+    # flattened into either plain success or plain failure (#296).
+    ok_routers = [item["router"] for item in results if item["ok"]]
+    failed_routers = [
+        {"router": item["router"], "reason": item.get("reason")}
+        for item in results if not item["ok"]
+    ]
+    if results and not failed_routers:
+        status = "ok"
+    elif ok_routers:
+        status = "partial"
+    else:
+        status = "failed"
     return {
-        "ok": bool(results) and all(item["ok"] for item in results),
+        "ok": status == "ok",
+        "status": status,
+        "ok_routers": ok_routers,
+        "failed_routers": failed_routers,
         "routers": results,
     }
 

@@ -385,8 +385,12 @@ class PartialTierFillTest(unittest.TestCase):
                 },
             }
 
+        smart_pool = eye("smart-pool")
+        smart_pool["litellm_params"] = {"model": "auto_router/complexity_router"}
+        alias_eye = eye("alias-eye")
         inventory = contracts.inventory([
-            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), eye("eye-a"), eye("eye-b"), eye("eye-c"), {
+            eye("__advisor_eye"), eye("auto"), eye("auto-advisor"), smart_pool,
+            alias_eye, eye("eye-a"), eye("eye-b"), eye("eye-c"), {
                 "model_name": "plain",
                 "model_info": {"id": "plain-1", "mode": "chat"},
             },
@@ -396,7 +400,7 @@ class PartialTierFillTest(unittest.TestCase):
             {"auto": {}}, self.assigned(),
             unavailable={"eye-a", "eye-b"},
             evidence=inventory, gaps=gaps,
-            quota={"eye-b": float("inf")},
+            quota={"eye-b": float("inf")}, aliases={"alias-eye"},
         )
         self.assertEqual(
             [model for model, _ in filled["auto"][tiers.T_VISION]],
