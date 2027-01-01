@@ -530,6 +530,13 @@ _PROMPT_ESCALATION = (
     "더 이상 승급하지 않고 그 tier를 유지합니다(최상위 tier가 재시도 상한입니다). 같은 tier에서의 "
     "단순 재요청은 실패 판정이 아니며, 형식·분량 같은 스타일 불만만으로는 승급하지 않습니다."
 )
+_PROMPT_HOLD = (
+    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
+    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 "
+    "못했고 사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 "
+    "조합을 다시 고르지 않습니다. 더 높은 tier가 발행되지 않았으므로 현재 tier를 "
+    "유지합니다(현재 tier가 재시도 상한입니다)."
+)
 
 
 def classifier_prompt(published, fallback: str | None = None, failed: str | None = None) -> str:
@@ -544,10 +551,13 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
 
     If ``failed`` is given, the escalation clause is only included when there
     is a higher published tier to promote to (i.e. ``escalation_path`` returns
-    non-empty).  When ``failed`` is omitted the clause is kept for backward
-    compatibility.  When ``failed`` is FRONTIER (the top text tier) and there
-    is nothing above it, a ``hold`` instruction is added instead of the
-    promotion clause.
+    non-empty).  When ``failed`` is omitted (the static per-router contract)
+    the same rule applies to the whole ladder: the promotion clause is kept
+    only when at least one published tier has a published tier above it,
+    otherwise the hold wording is used -- a "go up one tier" sentence would
+    promise an escalation the published ladder does not carry.  When
+    ``failed`` is FRONTIER (the top text tier) and there is nothing above it,
+    a ``hold`` instruction is added instead of the promotion clause.
     """
     if failed is not None:
         if not escalation_path(published, failed):
@@ -560,17 +570,20 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
                     "더 이상 승급하지 않고 그 tier를 유지합니다(최상위 tier가 재시도 상한입니다)."
                 )
             else:
-                escalation_clause = (
-                    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
-                    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 "
-                    "못했고 사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 "
-                    "조합을 다시 고르지 않습니다. 더 높은 tier가 발행되지 않았으므로 현재 tier를 "
-                    "유지합니다(현재 tier가 재시도 상한입니다)."
-                )
+                escalation_clause = _PROMPT_HOLD
         else:
             escalation_clause = _PROMPT_ESCALATION
     else:
-        escalation_clause = _PROMPT_ESCALATION
+        # The static contract cannot know which (model, effort) failed --
+        # that is per-request state the decision layer carries. The
+        # promotion clause is only truthful when the published ladder has a
+        # rung above some published tier; with no upper published tier the
+        # hold wording is the contract's truth and a "go up one tier"
+        # sentence would promise an escalation that does not exist.
+        if any(escalation_path(published, tier) for tier in published):
+            escalation_clause = _PROMPT_ESCALATION
+        else:
+            escalation_clause = _PROMPT_HOLD
     present = set(published)
     steps = []
     if T_VISION in present:

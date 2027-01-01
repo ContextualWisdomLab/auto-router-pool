@@ -795,6 +795,32 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         )
         self.assertEqual(targets, [0.004, 0.004, None])
 
+    def test_a_zero_resolution_coordinate_never_satisfies_the_predicate_alone(self):
+        # cwl-hermes-agent/coderabbit P2: with resolution x=0, y=5, b(40,41)
+        # rises on y by only 1 (< 5) and only "clears" x because x's
+        # resolution is 0. The strict rise and the measured step must come
+        # from the SAME coordinate, so a's target is c, not b.
+        candidates = [
+            ("a", {"dims": {"x": 40.0, "y": 40.0}, "in": 1.0, "out": 1.0}),
+            ("b", {"dims": {"x": 40.0, "y": 41.0}, "in": 2.0, "out": 2.0}),
+            ("c", {"dims": {"x": 60.0, "y": 60.0}, "in": 9.0, "out": 9.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("x", "y"), {"x": 0.0, "y": 5.0}, mix=self.MIX)
+        self.assertEqual(targets, [0.018, 0.018, None])
+
+    def test_a_zero_resolution_coordinate_still_promotes_on_a_real_rise(self):
+        # A zero-resolution coordinate must not satisfy the predicate with an
+        # equal score, but a genuine strict rise on it is still a promotion:
+        # with no adjacent rung measured, any rise is a measured step.
+        candidates = [
+            ("a", {"dims": {"x": 40.0, "y": 40.0}, "in": 1.0, "out": 1.0}),
+            ("b", {"dims": {"x": 40.0, "y": 41.0}, "in": 2.0, "out": 2.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("x", "y"), {"x": 0.0, "y": 0.0}, mix=self.MIX)
+        self.assertEqual(targets, [0.004, None])
+
     def test_a_barred_rungs_own_fallback_is_the_self_retry_marker(self):
         # A None or infinite weight is a target-*eligibility* exclusion, never
         # a retry bill: when nothing admissible measures above the rung, the

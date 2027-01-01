@@ -568,12 +568,16 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
                 continue
             if any(vector[d] < own[d] for d in dimensions):
                 continue
-            # A strictly rising score is required even when the measured
-            # resolution is zero: an equal coordinate is never a promotion.
-            if not any(vector[d] > own[d] for d in dimensions):
-                continue
+            # A promotion must rise on ONE coordinate by at least that
+            # coordinate's own measured resolution step. The strict rise and
+            # the measured step must come from the same coordinate: a
+            # zero-resolution coordinate (no adjacent rung measured) clears
+            # ``own[d] + 0.0`` with an equal score and must never satisfy
+            # the predicate alone. a(40,40), b(40,41) with resolution x=0,
+            # y=5 must promote to c(60,60), not to b.
             if not any(
-                vector[d] >= own[d] + float(resolutions.get(d, 0.0))
+                vector[d] > own[d]
+                and vector[d] >= own[d] + float(resolutions.get(d, 0.0))
                 for d in dimensions
             ):
                 continue

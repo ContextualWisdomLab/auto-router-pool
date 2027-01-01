@@ -1889,6 +1889,20 @@ class EscalationPromptTest(unittest.TestCase):
         # Should NOT contain the FRONTIER-specific instruction
         self.assertNotIn("최상위 tier인 " + tiers.FRONTIER, prompt)
 
+    def test_static_contract_holds_when_no_upper_tier_is_published(self):
+        # The static contract (failed omitted) cannot know which (model,
+        # effort) failed, so its promotion sentence is only truthful when
+        # the published ladder has a rung above some published tier; with a
+        # single text tier there is nothing to promote to and the hold
+        # wording is the contract's truth.
+        single = tiers.classifier_prompt({tiers.T_SIMPLE})
+        self.assertNotIn("한 단계 위 tier", single)
+        self.assertIn("더 높은 tier가 발행되지 않았으므로", single)
+        self.assertIn("현재 tier를 유지합니다", single)
+        ladder = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE})
+        self.assertIn("한 단계 위 tier", ladder)
+
 
 if __name__ == "__main__":
     unittest.main()
