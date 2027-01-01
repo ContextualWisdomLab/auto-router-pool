@@ -1857,6 +1857,37 @@ class EscalationPromptTest(unittest.TestCase):
         # Should NOT contain the promotion clause
         self.assertNotIn("한 단계 위 tier", prompt)
 
+    def test_hold_instruction_when_failed_is_not_frontier_and_no_path(self):
+        # When failed tier is not FRONTIER and no escalation path exists,
+        # the prompt should include a "hold current tier" instruction.
+        # This tests the fix for issue where failed != FRONTIER got no
+        # retry-cap instruction at all.
+        prompt = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT},  # No tiers above T_CHAT
+            tiers.T_CHAT,
+            failed=tiers.T_CHAT
+        )
+        # Should contain the hold instruction for current tier
+        self.assertIn("현재 tier를 유지합니다", prompt)
+        self.assertIn("재시도 상한 2회", prompt)
+        # Should NOT contain the promotion clause
+        self.assertNotIn("한 단계 위 tier", prompt)
+
+    def test_no_hold_at_unpublished_tier(self):
+        # When failed tier is FRONTIER but FRONTIER is not published,
+        # the prompt should NOT tell the classifier to hold at FRONTIER.
+        # This tests the fix for issue where prompt told classifier to
+        # hold an unpublished tier.
+        prompt = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE},  # FRONTIER not published
+            tiers.T_CHAT,
+            failed=tiers.FRONTIER  # But failed tier is FRONTIER
+        )
+        # Should contain the generic hold instruction, not FRONTIER-specific
+        self.assertIn("현재 tier를 유지합니다", prompt)
+        # Should NOT contain the FRONTIER-specific instruction
+        self.assertNotIn("최상위 tier인 " + tiers.FRONTIER, prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
