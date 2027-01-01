@@ -7,6 +7,13 @@ from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:  # pragma: no cover - exercised in CI
+    _HAS_HYPOTHESIS = False
+
 TIERS = {tiers.T_SIMPLE: ["small", "large"]}
 
 
@@ -805,6 +812,80 @@ class ClassifierTest(unittest.TestCase):
             apply.effort_supports([vetoed])["vetoed"], {"minimal", "low"})
         self.assertEqual(
             apply.classifier_reasoning_effort([vetoed], "vetoed"), "minimal")
+
+    def test_claims_reasoning_but_proves_no_rung_is_not_sent(self):
+        """Azure DeepSeek-V4-Flash: supports reasoning but proves no rung.
+
+        A deployment that claims ``supports_reasoning`` yet declares no
+        ``reasoning_effort_levels`` must not be treated as unconstrained: no
+        effort is proven safe for it, so ``reasoning_effort`` is never sent
+        and the router is refused rather than publishing a rung the provider
+        rejects as an unsupported parameter.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+            ),
+        ]
+        self.assertEqual(apply.effort_supports(rows)["small"], set())
+        self.assertIsNone(apply.classifier_reasoning_effort(rows, "small"))
+        for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertTrue(
+                apply._forbids_reasoning_effort_value(rows, "small", value))
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_value_absent_from_the_proven_ladder_is_not_sent(self):
+        """Azure DeepSeek-V4.1-Flash-1017 rejects ``medium`` (issue #303).
+
+        A stale catalogue ladder listing ``medium`` must not override the
+        proven supported set: an effort outside it is forbidden and the router
+        is refused rather than publishing the rejected value.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+                reasoning_effort_levels=["none", "low", "high", "max"],
+            ),
+        ]
+        self.assertEqual(
+            apply.effort_supports(rows)["small"], {"none", "low", "high", "max"})
+        self.assertTrue(
+            apply._forbids_reasoning_effort_value(rows, "small", "medium"))
+        self.assertFalse(
+            apply._forbids_reasoning_effort_value(rows, "small", "low"))
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "medium")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_unmeasured_deployment_stays_unconstrained(self):
+        """A deployment with no reasoning metadata keeps previous behaviour.
+
+        Only a deployment that actively claims reasoning support is tightened;
+        an entirely unmeasured group remains unconstrained so a catalogue that
+        does not declare a ladder keeps its previous behaviour.
+        """
+        rows = [model("small", 400000)]
+        self.assertNotIn("small", apply.effort_supports(rows))
+        self.assertFalse(
+            apply._forbids_reasoning_effort_value(rows, "small", "medium"))
 
     def test_verify_drift_catches_stale_classifier_reasoning_effort_readback(self):
         reasoning_model = model("budget", 400000)
@@ -2803,6 +2884,43 @@ class RoutingCheckCatalogTest(unittest.TestCase):
         self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
         plain = apply.routing_check(StubClient(), router_names=("auto-router",))
         self.assertTrue(plain["ok"], plain)
+
+
+if _HAS_HYPOTHESIS:  # pragma: no cover - hypothesis is a dev dependency
+
+    _RUNGS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    @given(
+        supports_reasoning=st.booleans(),
+        levels=st.one_of(
+            st.none(),
+            st.lists(st.sampled_from(_RUNGS), unique=True),
+        ),
+        claimed=st.booleans(),
+    )
+    @settings(max_examples=300)
+    def test_effort_support_is_exactly_the_proven_rung_set(supports_reasoning, levels, claimed):
+        """Property: a rung is admitted only when proven (issue #303).
+
+        ``effort_supports`` admits exactly the declared ladder for a
+        deployment that claims reasoning support, admits nothing when it
+        actively claims the parameter but proves no rung, and stays
+        unconstrained for a deployment with no claim at all. An unsupported
+        ``reasoning_effort`` value is therefore never admitted.
+        """
+        info = {"reasoning_effort_levels": levels, "supports_reasoning": supports_reasoning}
+        if claimed:
+            info["supported_openai_params"] = ["reasoning_effort"]
+        rows = [{"model_name": "m", "model_info": info}]
+        supports = apply.effort_supports(rows).get("m")
+        if supports_reasoning is False:
+            assert supports == set(), supports
+        elif levels is not None:
+            assert supports == set(levels), (supports, levels)
+        elif claimed:
+            assert supports == set(), supports
+        else:
+            assert "m" not in apply.effort_supports(rows)
 
 
 if __name__ == "__main__":
