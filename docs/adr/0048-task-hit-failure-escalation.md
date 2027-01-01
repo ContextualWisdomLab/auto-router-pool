@@ -1,4 +1,4 @@
-# ADR 0040 — A failed (model, effort) combination promotes one measured band up
+# ADR 0048 — A failed (model, effort) combination promotes one measured band up
 
 Date: 2026-12-31.
 
@@ -43,6 +43,11 @@ Three pieces, each measured, none a constant:
      clause is the decision-layer instruction, not runtime enforcement:
      the LP prices the promotion band (`escalation_targets`), and the
      gateway's request path enforces the failed-combination exclusion.
+   Scope note: `tiers.contract()` builds one static prompt per router and
+   therefore never passes the per-request `failed` argument — the
+   `failed`-aware hold branches of `classifier_prompt` serve callers that
+   build a per-request prompt with a known failed tier, and the static
+   contract carries the promotion/hold rule in prose instead.
 
 3. **Failure signal in the LP objective.** `assign.escalation_targets`
    reads the measured ladder and, for every candidate rung, finds the

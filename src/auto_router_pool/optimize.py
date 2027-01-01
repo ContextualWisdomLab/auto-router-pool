@@ -266,13 +266,28 @@ class Goal:
         Money stays the unit; a draining quota multiplies its model's bill
         by the pace scarcity, so conservation is bought inside the same
         program instead of by removing the model from a candidate list.
+
+        The run bill is charged at this candidate's governed cost. The
+        retry bill (when an escalation column exists) already carries the
+        *target* band's governed cost through ``escalation_targets`` and
+        is not multiplied by this candidate's quota again: the retry is
+        paid to the target model, not re-served on the failed rung.
         """
+        run = self.run_usd()
+        if not self.escalation_usd:
+            # Legacy form without an escalation column: the retry is priced
+            # as a re-run on this rung itself, so quota applies to the full
+            # expected cost.
+            return [
+                run[index] / self.success[index] * multiplier
+                if multiplier is not None and multiplier != float("inf") else 0.0
+                for index, multiplier in enumerate(self.quota)
+            ]
         return [
-            # None/infinite scarcity is the bound x = 0; its coefficient is
-            # irrelevant and must stay finite for the solver.
-            price * multiplier
+            run[index] * multiplier
+            + (1.0 - self.success[index]) * self.escalation_usd[index]
             if multiplier is not None and multiplier != float("inf") else 0.0
-            for price, multiplier in zip(self.expected(), self.quota)
+            for index, multiplier in enumerate(self.quota)
         ]
 
     def expected(self) -> list[float]:

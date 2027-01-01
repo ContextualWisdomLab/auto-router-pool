@@ -534,10 +534,16 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     """
     resolutions = resolutions or {}
     weights = weights or {}
-    costs = [
-        run_cost(rung, mix) * float(weights.get(name, 1.0))
-        for name, rung in candidates
-    ]
+    costs = []
+    for name, rung in candidates:
+        weight = weights.get(name, 1.0)
+        # A None weight (quota exhausted, bound x = 0) bars this rung from
+        # being an escalation target: price it at infinity so it is never
+        # chosen as a promotion band. An infinite weight has the same effect.
+        if weight is None or weight == float("inf"):
+            costs.append(float("inf"))
+        else:
+            costs.append(run_cost(rung, mix) * float(weight))
     targets: list[float] = []
     for index, (name, rung) in enumerate(candidates):
         own = _rung_vector(rung, dimensions)
@@ -552,8 +558,10 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
             # Fix 2: exclude candidates where all dimensions equal the failed rung
             if all(vector[d] == own[d] for d in dimensions):
                 continue
-            # Fix 1: only consider rungs that are priced AND available
-            if costs[other_index] is None:
+            # Fix 1: only consider rungs that are priced AND available;
+            # an unpriced or quota-barred rung (None/infinite cost) is not
+            # a promotion band.
+            if costs[other_index] is None or costs[other_index] == float("inf"):
                 continue
             if any(vector[d] < own[d] for d in dimensions):
                 continue

@@ -700,42 +700,26 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         # low's target is top's bill 0.010, not low's own 0.002.
         self.assertEqual(targets, [0.010, 0.010])
 
-    def test_excluding_one_unpriced_effort_does_not_remove_other_efforts(self):
-        # When a model has multiple rungs with different efforts,
-        # excluding one unpriced effort should not remove other priced efforts.
-        candidates = [
-            ("model-a", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0, "effort": "low"}),
-            ("model-a", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0, "effort": "high"}),
-        ]
-        # Mark the low effort as unpriced
-        targets = assign.escalation_targets(
-            candidates,
-            ("intel",),
-            {"intel": 1.0},
-            mix=self.MIX,
-            unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
-        )
-        # The high effort of model-a should still be available as a target
-        # (the unavailable set only excludes the specific (name, effort) pair)
-        self.assertEqual(targets, [0.010, 0.010])  # Both escalate to top's bill
-
-    def test_excluding_unsupported_effort_does_not_remove_supported_efforts(self):
-        # When a model has multiple efforts, excluding one unsupported
-        # should not remove other supported efforts.
-        candidates = [
-            ("model-b", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0, "effort": "low"}),
-            ("model-b", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0, "effort": "high"}),
-        ]
-        # Mark the low effort as unsupported
-        targets = assign.escalation_targets(
-            candidates,
-            ("intel",),
-            {"intel": 1.0},
-            mix=self.MIX,
-            unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
-        )
-        # The high effort of model-b should still be available as a target
-        self.assertEqual(targets, [0.010, 0.010])  # Both escalate to top's bill
+    def test_excluding_one_effort_does_not_remove_other_efforts(self):
+        # Excluding one (name, effort) pair from escalation targets keeps
+        # the model's other efforts available as targets, whether the
+        # excluded one is unpriced or unsupported.
+        for name in ("model-a", "model-b"):
+            candidates = [
+                (name, {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0, "effort": "low"}),
+                (name, {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0, "effort": "high"}),
+            ]
+            targets = assign.escalation_targets(
+                candidates,
+                ("intel",),
+                {"intel": 1.0},
+                mix=self.MIX,
+                unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
+            )
+            # Both candidates escalate to top's bill: the excluded low
+            # effort's own bill falls back to itself, and the high effort
+            # of the same model measures above it and serves as target.
+            self.assertEqual(targets, [0.010, 0.010])
 
     def test_a_rung_equal_on_one_axis_and_rising_on_another_is_a_target(self):
         # (40, 40) / (40, 41) / (60, 60): b is equal on code and strictly
@@ -769,6 +753,66 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         # multiplier; the own-bill fallback is priced through the own
         # multiplier.
         self.assertEqual(targets, [0.030, 0.030])
+
+    def test_a_none_quota_weight_is_never_an_escalation_target(self):
+        # A quota-exhausted rung (weight None) is never chosen as a
+        # promotion band by other rungs, but it can still promote to
+        # something above itself. Its weight must not raise.
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("exhausted", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+            ("top", {"dims": {"intel": 80.0}, "in": 2.0, "out": 2.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
+            weights={"low": 1.0, "exhausted": None, "top": 1.0},
+        )
+        # low skips exhausted and promotes to top's bill 0.004; exhausted
+        # also promotes to top; top holds its own bill (priced at 1.0).
+        self.assertEqual(targets, [0.004, 0.004, 0.004])
+
+    def test_an_infinite_quota_weight_is_never_an_escalation_target(self):
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("barred", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+            ("top", {"dims": {"intel": 80.0}, "in": 2.0, "out": 2.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
+            weights={"low": 1.0, "barred": float("inf"), "top": 1.0},
+        )
+        self.assertEqual(targets, [0.004, 0.004, 0.004])
+
+
+class ObjectiveQuotaTest(unittest.TestCase):
+    """The run bill is charged at the candidate's quota, the retry at the target's."""
+
+    def test_the_retry_bill_is_not_multiplied_by_the_candidate_quota(self):
+        target = goal(
+            names=["cheap", "strong"],
+            in_usd=[1.0, 4.0],
+            out_usd=[1.0, 4.0],
+            success=[0.5, 1.0],
+            escalation_usd=[8.0, 8.0],
+            quota=[3.0, 1.0],
+        )
+        # cheap: run 2.0 * 3.0 + 0.5 failure share * 8.0 target bill
+        # (already carrying the target's governed cost) = 10.0. Multiplying
+        # the retry by the candidate's quota again would read 14.0.
+        # strong: run 8.0 * 1.0 + 0 = 8.0.
+        self.assertEqual(target.objective(), [10.0, 8.0])
+
+    def test_the_legacy_form_keeps_quota_on_the_full_expected_cost(self):
+        target = goal(
+            names=["only"],
+            in_usd=[1.0],
+            out_usd=[1.0],
+            success=[0.5],
+            quota=[3.0],
+        )
+        # Without an escalation column the retry is a re-run on this rung,
+        # so the candidate's quota governs the whole expected cost.
+        self.assertEqual(target.objective(), [2.0 / 0.5 * 3.0])
 
 
 class RunUsdNoneGuardTest(unittest.TestCase):

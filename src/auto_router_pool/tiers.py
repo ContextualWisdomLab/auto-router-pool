@@ -2496,6 +2496,15 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
     definitions, examples, prompt and fallback are derived from the *published*
     tiers and written in the same patch. The fallback is the catch-all slot
     (:func:`fallback_slot`): a text-contract tier, or none.
+
+    The ``failed`` parameter of :func:`classifier_prompt` is intentionally
+    not passed here: ``failed`` is per-request state (which tier a request
+    already failed on), while this contract is built once per router. The
+    per-request failure enforcement happens at the gateway request path and
+    through the LP's escalation pricing (:func:`assign.escalation_targets`),
+    not in the static classification prompt. The ``failed``-aware prompt
+    branches remain for callers that build per-request prompts with a known
+    failed tier.
     """
     published = [tier for tier in tier_map if tier in definitions]
     fallback_tier = fallback_slot(
