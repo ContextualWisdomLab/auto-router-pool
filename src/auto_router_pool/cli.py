@@ -105,6 +105,7 @@ from .maintenance import (
     effort_suffix_pass,
     exempt_router_cooldowns,
     health_report,
+    output_cap_pass,
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
@@ -162,6 +163,7 @@ from .quarantine import (
     recent_routes,
     recent_traffic,
     spend_failure_report,
+    unhealthy_classifier_groups,
     unhealthy_decision_groups,
     verify_deployments,
 )
@@ -2477,6 +2479,9 @@ def _run_locked(args, settings: Settings) -> int:
             output["context_sync"] = context_sync_pass(
                 litellm, rows, prices, apply=args.apply
             )
+            output["output_cap"] = output_cap_pass(
+                litellm, rows, apply=args.apply
+            )
             output["effort_suffix"] = effort_suffix_pass(
                 litellm, rows, prices, apply=args.apply
             )
@@ -2820,6 +2825,7 @@ def _run_locked(args, settings: Settings) -> int:
     catalog_sync = None
     case_changes: list[dict] = []
     router_changes: list[dict] = []
+    output_cap_changes: list[dict] = []
     if args.sync_catalog or args.apply:
         # A group alias repeats its target's deployment row under the alias
         # name; counting it inflates the registry ceiling and replans redirects.
@@ -2831,6 +2837,14 @@ def _run_locked(args, settings: Settings) -> int:
             rows = live_rows()
         router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
         if args.apply and any(change.get("action") == "updated" for change in router_changes):
+            rows = live_rows()
+        # An output window declared at or above the whole context must be
+        # corrected before allocation and client catalogues read it, or the
+        # pool keeps handing the deployment requests it must reject.
+        output_cap_changes = output_cap_pass(litellm, rows, apply=args.apply)
+        if args.apply and any(
+            change.get("action") == "updated" for change in output_cap_changes
+        ):
             rows = live_rows()
         catalog_rows = [
             row for row in rows
@@ -4557,6 +4571,11 @@ def _run_locked(args, settings: Settings) -> int:
     unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
     for name in sorted(unhealthy_decisions):
         status.setdefault(name, "classifier_live_rate_limited")
+    # The LLM classifier is judged by the same live evidence: a group
+    # rejecting traffic for context or rate limits must not classify.
+    unhealthy_classifiers = unhealthy_classifier_groups(rows, failure_report)
+    for name in sorted(unhealthy_classifiers):
+        status.setdefault(name, "classifier_live_failure")
 
     decision = None
     # Decision-only benchmarks do not prove the configured chat-quality vector.
@@ -4582,7 +4601,7 @@ def _run_locked(args, settings: Settings) -> int:
         # than the tiering it saves.
         classifier_model, classifier_note = probed_classifier(
             litellm, rows, candidates, budget_index_floor,
-            unavailable=unavailable, status=status,
+            unavailable=set(unavailable) | unhealthy_classifiers, status=status,
             quality_floors=quality_floors,
             instruction_floor=instruction_floor,
             min_rpm=min_classifier_rpm,
@@ -4752,6 +4771,7 @@ def _run_locked(args, settings: Settings) -> int:
         "catalog_sync": catalog_sync,
         "case_normalize": case_changes,
         "router_metadata": router_changes,
+        "output_cap": output_cap_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
         "retirement_replacements": retirement_replacement_receipts,

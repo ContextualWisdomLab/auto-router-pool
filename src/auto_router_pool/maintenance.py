@@ -22,6 +22,7 @@ import math
 from . import catalog
 from .extra_catalogs import atomic
 from .limits import is_router
+from .pool import CHAT_MODES, feasible_output_cap
 
 REDIS_CONTAINER = os.environ.get("AGENT_GATEWAY_REDIS_CONTAINER", "agent-gateway-redis")
 REDIS_CONF = Path(os.environ.get(
@@ -517,6 +518,57 @@ def _identity_keys(row: dict) -> list[str]:
         if normalized and normalized not in keys:
             keys.append(normalized)
     return keys
+
+
+def output_cap_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Correct output windows declared at or above the whole context.
+
+    A deployment whose max_output_tokens (or legacy max_tokens)
+    equals its max_input_tokens claims it can emit its entire context
+    as output; providers enforce input plus output against that context,
+    so every request carrying that output budget is rejected upstream
+    (DeepSeek-V3.2, 2027-01-01: max_tokens 163840 against a 131072 total).
+    The feasible cap replaces the claim in the registry itself, so tier
+    allocation, router caps and client catalogues all read a window the
+    deployment can serve. Idempotent: a corrected row is left alone.
+    """
+    changes = []
+    for row in rows:
+        info = row.get("model_info") or {}
+        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
+            continue
+        if is_router(row):
+            continue
+        identifier = info.get("id")
+        if not identifier:
+            continue
+        max_input = info.get("max_input_tokens")
+        declared = [
+            info.get(field) for field in ("max_output_tokens", "max_tokens")
+            if type(info.get(field)) is int and info.get(field) > 0
+        ]
+        if not declared:
+            continue
+        cap = feasible_output_cap(max_input, max(declared))
+        if cap is None or all(value <= cap for value in declared):
+            continue
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe="")}/update",
+                {"model_info": {"max_output_tokens": cap, "max_tokens": cap}},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": row["model_name"], "deployment": identifier,
+                    "action": "failed", "detail": f"error_{result['error_status']}",
+                })
+                continue
+        changes.append({
+            "model": row["model_name"], "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "max_output_tokens": cap,
+        })
+    return changes
 
 
 def context_sync_pass(client, rows: list[dict], prices: dict | None = None,

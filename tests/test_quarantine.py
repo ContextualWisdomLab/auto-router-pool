@@ -2353,7 +2353,9 @@ class LiveFailureSweepTest(unittest.TestCase):
             {"available": False, "rows": []},
         )
 
-    def test_failure_stats_from_report_drops_unsupported_and_transient_failures(self):
+    def test_failure_stats_from_report_counts_rate_limit_incidence(self):
+        # Unsupported-effort, upstream, timeout and unknown failures stay
+        # out, but rate-limit incidence is allocation evidence (ADR 0047).
         report = {
             "available": True,
             "rows": [{
@@ -2372,9 +2374,15 @@ class LiveFailureSweepTest(unittest.TestCase):
         }
 
         self.assertEqual(quarantine.failure_stats_from_report(report), [{
+            "model_id": "dep-effort", "model": "provider/model",
+            "call_type": "acompletion", "requests": 27,
+            "ok": 0, "bad": 8, "rate_limited": 8,
+            "context_limited": 0, "permanent": 0,
+        }, {
             "model_id": "dep-permanent", "model": "provider/other",
             "call_type": "anthropic_messages", "requests": 10,
-            "ok": 1, "bad": 3,
+            "ok": 1, "bad": 4, "rate_limited": 1,
+            "context_limited": 0, "permanent": 3,
         }])
         self.assertEqual(
             quarantine.failure_stats_from_report({"available": False, "rows": []}), []
@@ -2393,7 +2401,8 @@ class LiveFailureSweepTest(unittest.TestCase):
         stats = quarantine.spend_failure_stats(runner=lambda *args, **kwargs: Complete())
         self.assertEqual(stats, [{
             "model_id": "dep", "model": "provider/model", "call_type": "acompletion",
-            "requests": 9, "ok": 0, "bad": 8,
+            "requests": 9, "ok": 0, "bad": 8, "rate_limited": 0,
+            "context_limited": 0, "permanent": 8,
         }])
         # These are disjoint SQL predicates: the adapter must not reinterpret
         # permanent as a pre-exclusion total when building legacy sweep input.

@@ -1402,6 +1402,13 @@ sql = (
     "  ) "
     ") AS rate_limited, "
     "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  (COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%prompt is too long%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%context_length_exceeded%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%maximum context length%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%Context Window exceeded%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%context window limit%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%No models have context window%%')) AS context_limited, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
     "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('500','502','503','504')) AS upstream_error, "
     "COUNT(*) FILTER (WHERE status = 'failure' AND ("
     "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('408','timeout','TimeoutError') "
@@ -1439,10 +1446,11 @@ print(json.dumps([
         "ok": int(ok or 0), "permanent": int(permanent or 0),
         "unsupported_effort": int(unsupported_effort or 0),
         "rate_limited": int(rate_limited or 0),
+        "context_limited": int(context_limited or 0),
         "upstream_error": int(upstream_error or 0),
         "timeout": int(timeout or 0), "unknown": int(unknown or 0),
     }
-    for model_id, model, call_type, requests, ok, permanent, unsupported_effort, rate_limited, upstream_error, timeout, unknown in rows
+    for model_id, model, call_type, requests, ok, permanent, unsupported_effort, rate_limited, context_limited, upstream_error, timeout, unknown in rows
 ]))
 """
 
@@ -1487,7 +1495,7 @@ def spend_failure_report(
         clean = {key: item[key] for key in ("model_id", "model", "call_type")}
         numeric_fields = (
             "requests", "ok", "permanent", "unsupported_effort",
-            "rate_limited", "upstream_error", "timeout", "unknown",
+            "rate_limited", "context_limited", "upstream_error", "timeout", "unknown",
         )
         numeric_fields += ("effort_attempts",) if "effort_attempts" in item else ()
         for category in numeric_fields:
@@ -1509,10 +1517,21 @@ def failure_stats_from_report(report: dict) -> list[dict]:
         ok = item["ok"]
         # The SQL permanent predicate already excludes unsupported-effort
         # failures. Subtracting their separate count again hides real failures.
-        bad = item["permanent"]
+        # Context-limit and rate-limit rejections are allocation evidence,
+        # not client noise: a group the router keeps handing requests it
+        # must reject, or that is rate limited in live traffic, has to lose
+        # allocation instead of reading as perfectly reliable.
+        bad = (
+            item["permanent"]
+            + int(item.get("rate_limited") or 0)
+            + int(item.get("context_limited") or 0)
+        )
         if ok or bad:
             rows.append({**{key: item[key] for key in ("model_id", "model", "call_type")},
-                         "requests": item["requests"], "ok": ok, "bad": bad})
+                         "requests": item["requests"], "ok": ok, "bad": bad,
+                         "rate_limited": int(item.get("rate_limited") or 0),
+                         "context_limited": int(item.get("context_limited") or 0),
+                         "permanent": item["permanent"]})
     return rows
 
 
@@ -1545,7 +1564,8 @@ def decision_failure_stats_from_report(rows: list[dict], report: dict) -> list[d
         if (item.get("model_id"), item.get("model")) not in live_keys:
             continue
         ok = int(item.get("ok") or 0)
-        bad = int(item.get("permanent") or 0) + int(item.get("rate_limited") or 0)
+        bad = (int(item.get("permanent") or 0) + int(item.get("rate_limited") or 0)
+               + int(item.get("context_limited") or 0))
         if ok or bad:
             out.append({
                 **{key: item[key] for key in ("model_id", "model", "call_type")},
@@ -1558,25 +1578,30 @@ def decision_failure_stats_from_report(rows: list[dict], report: dict) -> list[d
     return out
 
 
-def unhealthy_decision_groups(
+def unhealthy_classifier_groups(
     rows: list[dict],
     report: dict,
     *,
     min_errors: int = CLASSIFIER_RATE_LIMIT_MIN_ERRORS,
     min_rate: float = CLASSIFIER_RATE_LIMIT_MIN_RATE,
 ) -> set[str]:
-    """Decision-only model groups whose live deployments fail persistently in traffic."""
-    stats = decision_failure_stats_from_report(rows, report)
+    """Model groups whose live deployments fail persistently in traffic.
+
+    The classifier runs on every request, so a group rejecting live calls
+    for context limits, rate limits or permanent errors must not be
+    selected to classify, however cheap its quality solve looks. Evidence
+    is the categorized spend-log report, matched per deployment.
+    """
+    stats = failure_stats_from_report(report)
     if not stats:
         return set()
     by_key: dict[tuple[str, str], list[dict]] = {}
     for entry in stats:
         by_key.setdefault((entry["model_id"], entry["model"]), []).append(entry)
     unhealthy: set[str] = set()
-    decision_names = set(decision_models(rows or []))
     for row in rows or ():
         name = row.get("model_name")
-        if name not in decision_names:
+        if not name:
             continue
         info = row.get("model_info") or {}
         if info.get("blocked"):
@@ -1596,6 +1621,20 @@ def unhealthy_decision_groups(
                 unhealthy.add(name)
                 break
     return unhealthy
+
+
+def unhealthy_decision_groups(
+    rows: list[dict],
+    report: dict,
+    *,
+    min_errors: int = CLASSIFIER_RATE_LIMIT_MIN_ERRORS,
+    min_rate: float = CLASSIFIER_RATE_LIMIT_MIN_RATE,
+) -> set[str]:
+    """Decision-only model groups whose live deployments fail persistently."""
+    decision_names = set(decision_models(rows or []))
+    return unhealthy_classifier_groups(
+        rows, report, min_errors=min_errors, min_rate=min_rate
+    ) & decision_names
 
 
 def spend_failure_stats(
