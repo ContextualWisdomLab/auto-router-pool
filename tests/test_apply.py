@@ -951,6 +951,76 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(
             apply.effort_supports([flagged, silent])["small"], set())
 
+    def test_ladder_omitting_a_flag_proven_rung_keeps_that_rung(self):
+        """A ladder does not erase the rungs its own deployment's flags prove.
+
+        One deployment declares a ladder that omits ``low`` while its
+        ``supports_low_reasoning_effort`` flag proves ``low``; a sibling claims
+        the parameter with no ladder and the same positive flag. The ladder
+        used to be returned alone, so the group intersection collapsed to
+        empty and the tier lost its solved effort entirely. Each deployment's
+        non-empty ladder must be combined with that deployment's positive
+        flag evidence before the group intersection.
+        """
+        laddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            reasoning_effort_levels=["high"],
+            supports_low_reasoning_effort=True,
+        )
+        unladddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(laddered["model_info"]), {"high", "low"})
+        self.assertEqual(
+            apply.effort_supports([laddered, unladddered])["small"], {"low"})
+
+    def test_explicit_empty_ladder_still_proves_nothing(self):
+        """An explicit empty ladder is negative evidence even with a flag.
+
+        ``reasoning_effort_levels: []`` refutes the ladder, so the rungs stay
+        empty and the group intersection keeps refusing ``reasoning_effort``;
+        a positive flag must not resurrect the deployment the empty ladder
+        refuted.
+        """
+        emptied = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            reasoning_effort_levels=[],
+            supports_low_reasoning_effort=True,
+        )
+        unladddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(emptied["model_info"]), set())
+        self.assertEqual(
+            apply.effort_supports([emptied, unladddered])["small"], set())
+
+    def test_unclaimed_params_still_prove_nothing(self):
+        """A deployment that does not claim ``reasoning_effort`` stays empty."""
+        unclaimed = model(
+            "small",
+            400000,
+            supported_openai_params=["temperature"],
+            supports_reasoning=True,
+            reasoning_effort_levels=["high"],
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(unclaimed["model_info"]), set())
+        self.assertEqual(apply.effort_supports([unclaimed])["small"], set())
+
     def test_unmeasured_deployment_stays_unconstrained(self):
         """A deployment with no reasoning metadata keeps previous behaviour.
 
@@ -3006,7 +3076,21 @@ if _HAS_HYPOTHESIS:  # pragma: no cover - hypothesis is a dev dependency
             if supports_reasoning is False:
                 expected = set()
             elif levels is not None:
-                expected = set(levels)
+                # An explicit empty ladder is measured negative evidence,
+                # not absence: no rung is proven by the ladder itself.
+                if not levels:
+                    expected = set()
+                else:
+                    # A non-empty ladder is combined with this deployment's
+                    # positive flag evidence before the group intersection
+                    # (issue #303): a flag-proven rung the ladder omits still
+                    # counts toward this deployment's proven set.
+                    expected = set(levels)
+                    expected |= {
+                        rung
+                        for rung, flag in apply.EFFORT_FLAGS.items()
+                        if flags.get(flag) is True
+                    }
             elif claimed:
                 expected = {
                     rung

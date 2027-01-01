@@ -91,9 +91,20 @@ def _deployment_efforts(info: dict) -> set[str] | None:
     levels = info.get("reasoning_effort_levels")
     if isinstance(levels, list):
         # An explicit empty list is measured negative evidence, not absence.
-        return {
+        rungs = {
             str(level) for level in levels if isinstance(level, str) and level
         }
+        if not rungs:
+            return set()
+        # A non-empty ladder is one deployment's evidence, not the whole
+        # truth about it: a positive per-rung flag proves a rung the ladder
+        # omitted just as it does in the no-ladder branch below. Unioning
+        # before the group intersection keeps a rung every deployment
+        # actually proved from being dropped because one ladder omitted it.
+        rungs |= {
+            rung for rung, flag in EFFORT_FLAGS.items() if info.get(flag) is True
+        }
+        return rungs
     # A deployment that actively claims the parameter but proves no rung must
     # not be treated as unconstrained: no effort is proven safe for it, so it
     # must not be sent ``reasoning_effort`` at all. Azure, for example,
