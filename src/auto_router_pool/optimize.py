@@ -85,9 +85,11 @@ class Goal:
     # Expected USD of the escalation target for each candidate: the promoted
     # band the router sends a failed request to. A failed request is not
     # retried on the same rung -- the decision layer promotes one measured
-    # band above it, so the retry is billed at the target's
-    # price, not this rung's. An empty column keeps the legacy semantics
-    # (the retry is charged on this rung itself).
+    # band above it, so the retry is billed at the target's governed
+    # price, not this rung's. A None cell marks the exception: a rung with
+    # no stronger sibling is retried on itself, so its retry is billed at
+    # this rung's own quota-governed run cost. An empty column keeps the
+    # legacy semantics (the retry is charged on this rung itself).
     escalation_usd: list = field(default_factory=list)
     success: list = field(default_factory=list)
     dims: dict = field(default_factory=dict)
@@ -154,18 +156,17 @@ class Goal:
             # escalates for free".
             self.escalation_usd = []
         else:
-            values = [float(value) for value in self.escalation_usd]
+            values = [
+                None if value is None else float(value)
+                for value in self.escalation_usd
+            ]
             if len(values) < size:
                 # A rung with no strictly stronger sibling is retried on
-                # itself: the target's price is this rung's own bill.
-                # Use None as a padding marker so a measured 0.0 target
-                # (free promoted band) is not conflated with missing data.
-                padded = values + [None] * (size - len(values))
-                run = self.run_usd()
-                values = [
-                    float(run[i]) if cell is None else cell
-                    for i, cell in enumerate(padded)
-                ]
+                # itself: the None marker tells the objective to bill that
+                # retry at this rung's own quota-governed run cost. A
+                # measured 0.0 target (free promoted band) stays 0.0 and
+                # is never conflated with the marker.
+                values = values + [None] * (size - len(values))
             self.escalation_usd = values[:size]
         success = [float(value) if value else 1.0 for value in self.success]
         if len(success) < size:
@@ -271,7 +272,11 @@ class Goal:
         retry bill (when an escalation column exists) already carries the
         *target* band's governed cost through ``escalation_targets`` and
         is not multiplied by this candidate's quota again: the retry is
-        paid to the target model, not re-served on the failed rung.
+        paid to the target model, not re-served on the failed rung. A
+        ``None`` cell is the exception: it marks a rung with no stronger
+        sibling, whose retry is re-served on this rung itself, so the
+        retry bill is this rung's own governed run cost -- the same quota
+        scarcity governs a re-run of the failed rung.
         """
         run = self.run_usd()
         if not self.escalation_usd:
@@ -285,7 +290,11 @@ class Goal:
             ]
         return [
             run[index] * multiplier
-            + (1.0 - self.success[index]) * self.escalation_usd[index]
+            + (1.0 - self.success[index]) * (
+                run[index] * multiplier
+                if self.escalation_usd[index] is None
+                else self.escalation_usd[index]
+            )
             if multiplier is not None and multiplier != float("inf") else 0.0
             for index, multiplier in enumerate(self.quota)
         ]
@@ -297,7 +306,9 @@ class Goal:
         itself (the legacy ``run / success`` form). With one, a failed
         request is promoted to the band the decision layer actually sends
         it to, so the expected cost of the rung is its own bill plus the
-        failure share times the escalation target's bill.
+        failure share times the escalation target's bill. A ``None`` cell
+        marks a rung retried on itself: its retry bill is its own run
+        cost.
         """
         run = self.run_usd()
         if not self.escalation_usd:
@@ -305,7 +316,10 @@ class Goal:
                     for index in range(len(self.names))]
         return [
             run[index]
-            + (1.0 - self.success[index]) * self.escalation_usd[index]
+            + (1.0 - self.success[index]) * (
+                run[index] if self.escalation_usd[index] is None
+                else self.escalation_usd[index]
+            )
             for index in range(len(self.names))
         ]
 

@@ -814,6 +814,40 @@ class RolesTest(unittest.TestCase):
                 for gap in gaps)
         )
 
+    def test_selection_bar_relaxation_reprices_the_retry_column(self):
+        """The rebuilt program prices retries against the newly eligible bands.
+
+        Graphify 2027-01-01: selection-bar relaxation unbans a rung whose
+        only bar was the unmeasured quota and re-admits it at the ungoverned
+        multiplier, but ``rebuild`` copied the pre-relaxation
+        ``escalation_usd`` -- other candidates' failures kept being priced
+        against the bands that were barred when the column was computed.
+        """
+        captured: list = []
+        choose = assign.optimize.choose_pool
+
+        def capture(programs, *args, **kwargs):
+            captured.append(dict(programs))
+            return choose(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool",
+                               side_effect=capture):
+            assign.roles(
+                self.ladders,
+                quota={name: None for name in self.ladders},
+            )
+        # Every rung started quota-barred, so no cell could serve as a
+        # promotion band and the first program held the self-retry marker
+        # everywhere.
+        initial = captured[0]["budget"].escalation_usd
+        self.assertTrue(all(cell is None for cell in initial),
+                        initial)
+        # After the lift the rungs are admissible at the ungoverned
+        # multiplier: the recomputed column prices a failing rung's retry at
+        # the band it promotes to instead of keeping the stale markers.
+        final = captured[-1]["budget"].escalation_usd
+        self.assertFalse(all(cell is None for cell in final), final)
+
     def test_measured_zero_quota_stays_barred(self):
         """Infinite scarcity is a measured zero remainder, not missing
         evidence: the selection bar must not resurrect a depleted model."""
@@ -1683,7 +1717,9 @@ class EscalationRoleProgramTest(unittest.TestCase):
         self.assertAlmostEqual(goal.escalation_usd[0], 0.0100, places=6)
         self.assertAlmostEqual(goal.escalation_usd[1], 0.0100, places=6)
         self.assertAlmostEqual(goal.escalation_usd[2], 0.0200, places=6)
-        self.assertAlmostEqual(goal.escalation_usd[3], 0.0200, places=6)
+        # top/max has nothing above it: the None self-retry marker, billed
+        # by the objective at top/max's own governed run cost.
+        self.assertIsNone(goal.escalation_usd[3])
         expected = goal.expected()
         self.assertAlmostEqual(expected[0], 0.0070, places=6)
         self.assertAlmostEqual(expected[1], 0.0055, places=6)

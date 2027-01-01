@@ -837,12 +837,18 @@ s.t.       one candidate per role
 `run[c]` is the sum of the input, reasoning and visible-output bills.
 `escalation_target[c]` is the bill of the band a failed request on `c` is
 promoted to -- the cheapest rung measuring strictly above `c` by the roster's
-own per-construct resolution, or `c`'s own bill when nothing measures above
-it. A request that fails is priced at the band the decision layer actually
-moves it to, not re-served on the failed rung.  A rung with nothing above it
-falls back to its own bill (a failure there holds at the top band), so a
-target bill is always defined; only a caller that omits the escalation column
-entirely gets the legacy run/success form.
+own per-construct resolution. A request that fails is priced at the band the
+decision layer actually moves it to, not re-served on the failed rung, so the
+target's bill carries the *target's* governed price (its quota scarcity), and
+the failed rung's quota never multiplies it. A rung with nothing above it
+holds the `None` self-retry marker: its retry is re-served on itself, so the
+objective bills that retry at the rung's own quota-governed run cost --
+`run[c] * quota[c]` -- and no eligibility marker can leak into the column as
+an infinity. When the selection-bar relaxation re-admits a rung, the column
+is re-priced against the relaxed program before the program is rebuilt, so a
+failing rung's retry is priced at the bands it can actually promote to. Only
+a caller that omits the escalation column entirely gets the legacy
+run/success form.
 
 The three bills are summed because they are the same unit, and they are still
 reported separately. Quality never enters the objective, so it can never be

@@ -510,8 +510,11 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     strictly above the failed one: every construct coordinate at least as
     strong, and at least one coordinate stronger by that coordinate's own
     measured resolution. When no candidate measures above the rung -- it
-    already holds the pool's top band -- the retry stays on the rung and the
-    target's bill is the rung's own.
+    already holds the pool's top band -- the retry stays on the rung and
+    the returned cell is ``None``: the objective reads that marker as
+    "bill the retry at this rung's own quota-governed run cost", so the
+    self-retry is never cheaper than its governed price and no eligibility
+    marker can leak into the column as ``inf``.
 
     ``resolutions`` maps a construct to its measured step; a missing map or a
     missing coordinate falls back to zero, which makes "strictly above" read
@@ -576,21 +579,16 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
                 continue
             if best is None or costs[other_index] < best:
                 best = costs[other_index]
-        if best is None:
-            # Keep the failed rung's own bill when nothing measures above it;
-            # a rung with no measured price has no bill to charge. The bill
-            # is the rung's *list* price, never the quota-barred eligibility
-            # marker: the retry here is served by the rung itself, whose run
-            # term the objective already charges through the quota column,
-            # and a selection-bar relaxation re-admits a barred rung at the
-            # ungoverned multiplier without recomputing this column -- so an
-            # infinite marker leaking in would make the objective read
-            # ``(1 - success) * inf`` (``nan`` when the rung never failed).
-            if costs[index] is not None and math.isfinite(costs[index]):
-                best = costs[index]
-            else:
-                own_bill = run_cost(rung, mix)
-                best = float(own_bill) if own_bill is not None else 0.0
+        # Nothing measures above a rung whose ``best`` stayed None, so the
+        # retry is served by the rung itself: the cell is the ``None``
+        # self-retry marker, which the objective bills at the rung's own
+        # quota-governed run cost. A marker, never a price: the quota-barred
+        # eligibility marker can no longer leak into the column as ``inf``
+        # and make the objective read ``(1 - success) * inf`` (``nan`` when
+        # the rung never failed), and a self-retry is priced from the
+        # multiplier the program actually carries -- including after a
+        # selection-bar relaxation re-admits the rung at the ungoverned
+        # multiplier.
         targets.append(best)
     return targets
 
@@ -1715,7 +1713,39 @@ def roles(ladders: dict, previous: dict | None = None,
             if (programs[role].banned == safe_banned
                     and relaxed_quota == list(goal_specs[role].get("quota") or [])):
                 continue
-            rebuild(role, banned=safe_banned, quota=relaxed_quota)
+            # The lift changes which rungs the program may select and at
+            # which multiplier their bills are governed, so the retry column
+            # is re-priced against the relaxed program: a rung whose only
+            # bar was the unmeasured quota is now a promotion band, and the
+            # copied pre-relaxation column would keep pricing other
+            # candidates' failures against the bands that were barred when
+            # it was computed. Only the permanent bars (zero-success,
+            # unavailable, unpriced) stay excluded as promotion bands --
+            # exactly the rungs ``safe_banned`` keeps barred. The construct
+            # coordinates stay the roster's measured ``dimensions``: the
+            # spec's ``floors`` may already have been emptied by the
+            # quality-floor relaxation above, and the column compares rung
+            # vectors, not floor values.
+            relaxed_weights = {}
+            for (name, _), value in zip(goals[role][0],
+                                        goal_specs[role].get("quota") or []):
+                relaxed_weights[name] = 1.0 if value is None else value
+            rebuild(
+                role, banned=safe_banned, quota=relaxed_quota,
+                escalation_usd=escalation_targets(
+                    goals[role][0], dimensions,
+                    resolutions=dimensional_resolution(
+                        selectable_ladders or ladders, dimensions),
+                    mix=mix,
+                    unavailable={
+                        (name, rung.get("effort"))
+                        for name, rung in goals[role][0]
+                        if name in unavailable or name in excluded
+                        or not rung.get("price_measured", True)
+                    },
+                    weights=relaxed_weights,
+                ),
+            )
             retry_with("selection_bar:%s" % role)
             if picked is not None:
                 break

@@ -1,6 +1,13 @@
+import math
 import typing
 import unittest
 from unittest import mock
+
+try:
+    from hypothesis import given, settings, strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:  # pragma: no cover - the property suite is optional
+    _HAS_HYPOTHESIS = False
 
 from auto_router_pool import assign, optimize
 
@@ -667,10 +674,10 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         ]
         targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
         # low escalates to strong (cheaper than high at the same strength),
-        # high escalates to strong, strong has nothing above it. A dearer
-        # promotion band is the penalty, never collapsed onto the cheap
-        # failed rung's own bill.
-        self.assertEqual(targets, [0.006, 0.006, 0.006])
+        # high escalates to strong, strong has nothing above it and holds
+        # the None self-retry marker. A dearer promotion band is the
+        # penalty, never collapsed onto the cheap failed rung's own bill.
+        self.assertEqual(targets, [0.006, 0.006, None])
 
     def test_a_dominated_or_equal_rung_is_not_a_target(self):
         candidates = [
@@ -678,7 +685,9 @@ class EscalationTargetSelectionTest(unittest.TestCase):
             ("same", {"dims": {"intel": 50.0}, "in": 0.5, "out": 0.5}),
         ]
         targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
-        self.assertEqual(targets, [0.002, 0.001])
+        # Neither rung has anything measuring above it (the equal rung is
+        # not a promotion): both cells are the self-retry marker.
+        self.assertEqual(targets, [None, None])
 
     def test_one_resolution_step_is_required_on_at_least_one_construct(self):
         candidates = [
@@ -687,7 +696,8 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         ]
         # 0.4 is inside the measured resolution, so b does not measure above a.
         targets = assign.escalation_targets(candidates, ("code", "reason"), {"code": 0.5, "reason": 0.5}, mix=self.MIX)
-        self.assertEqual(targets, [0.002, 0.004])
+        # Neither rung has anything measuring above it: self-retry markers.
+        self.assertEqual(targets, [None, None])
 
     def test_a_dearer_promotion_band_is_never_collapsed_to_the_own_bill(self):
         # The failed rung's own price must not absorb the penalty: when the
@@ -697,8 +707,9 @@ class EscalationTargetSelectionTest(unittest.TestCase):
             ("top", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
         ]
         targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
-        # low's target is top's bill 0.010, not low's own 0.002.
-        self.assertEqual(targets, [0.010, 0.010])
+        # low's target is top's bill 0.010, not low's own 0.002; top has
+        # nothing above it and holds the None self-retry marker.
+        self.assertEqual(targets, [0.010, None])
 
     def test_excluding_one_effort_does_not_remove_other_efforts(self):
         # Excluding one (name, effort) pair from escalation targets keeps
@@ -716,10 +727,10 @@ class EscalationTargetSelectionTest(unittest.TestCase):
                 mix=self.MIX,
                 unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
             )
-            # Both candidates escalate to top's bill: the excluded low
-            # effort's own bill falls back to itself, and the high effort
-            # of the same model measures above it and serves as target.
-            self.assertEqual(targets, [0.010, 0.010])
+            # The low effort escalates to the high effort of the same model,
+            # which measures above it and serves as target; the high effort
+            # has nothing above it and holds the self-retry marker.
+            self.assertEqual(targets, [0.010, None])
 
     def test_a_rung_equal_on_one_axis_and_rising_on_another_is_a_target(self):
         # (40, 40) / (40, 41) / (60, 60): b is equal on code and strictly
@@ -735,8 +746,8 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         )
         # a escalates to b (cheapest strictly-above rung, 0.006 < 0.010);
         # b escalates to c (a's reason 40 is below b's 41, so a is not above);
-        # c has nothing above it and holds its own bill.
-        self.assertEqual(targets, [0.006, 0.010, 0.010])
+        # c has nothing above it and holds the None self-retry marker.
+        self.assertEqual(targets, [0.006, 0.010, None])
 
     def test_target_bill_is_priced_through_the_quota_weight(self):
         # A quota-governed target band is charged at its governed price:
@@ -750,9 +761,9 @@ class EscalationTargetSelectionTest(unittest.TestCase):
             weights={"low": 1.0, "top": 3.0},
         )
         # low's target is top's 0.010 bill priced through top's 3x quota
-        # multiplier; the own-bill fallback is priced through the own
-        # multiplier.
-        self.assertEqual(targets, [0.030, 0.030])
+        # multiplier; top has nothing above it and holds the None
+        # self-retry marker (no price to carry).
+        self.assertEqual(targets, [0.030, None])
 
     def test_a_none_quota_weight_is_never_an_escalation_target(self):
         # A quota-exhausted rung (weight None) is never chosen as a
@@ -768,8 +779,9 @@ class EscalationTargetSelectionTest(unittest.TestCase):
             weights={"low": 1.0, "exhausted": None, "top": 1.0},
         )
         # low skips exhausted and promotes to top's bill 0.004; exhausted
-        # also promotes to top; top holds its own bill (priced at 1.0).
-        self.assertEqual(targets, [0.004, 0.004, 0.004])
+        # also promotes to top; top has nothing above it and holds the
+        # None self-retry marker.
+        self.assertEqual(targets, [0.004, 0.004, None])
 
     def test_an_infinite_quota_weight_is_never_an_escalation_target(self):
         candidates = [
@@ -781,18 +793,19 @@ class EscalationTargetSelectionTest(unittest.TestCase):
             candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
             weights={"low": 1.0, "barred": float("inf"), "top": 1.0},
         )
-        self.assertEqual(targets, [0.004, 0.004, 0.004])
+        self.assertEqual(targets, [0.004, 0.004, None])
 
-    def test_a_barred_rungs_own_fallback_bill_is_its_list_price(self):
+    def test_a_barred_rungs_own_fallback_is_the_self_retry_marker(self):
         # A None or infinite weight is a target-*eligibility* exclusion, never
         # a retry bill: when nothing admissible measures above the rung, the
-        # retry stays on the rung itself and the target's bill is its own list
-        # price. An infinite marker leaking into the column would make the
-        # objective read ``(1 - success) * inf`` -- ``nan`` exactly when the
-        # rung never failed -- and the selection-bar relaxation re-admits a
-        # barred rung at the ungoverned multiplier without recomputing this
-        # column (live 2027-01-02: every pool candidate carried an unmeasured
-        # quota and the solver crashed on nan coefficients).
+        # retry stays on the rung itself and the cell is the ``None`` marker
+        # the objective bills at the rung's own quota-governed run cost. An
+        # infinite marker leaking into the column would make the objective
+        # read ``(1 - success) * inf`` -- ``nan`` exactly when the rung never
+        # failed -- and the selection-bar relaxation re-admits a barred rung
+        # at the ungoverned multiplier (live 2027-01-02: every pool candidate
+        # carried an unmeasured quota and the solver crashed on nan
+        # coefficients); the marker contract keeps that class impossible.
         candidates = [
             ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
             ("top", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
@@ -802,7 +815,13 @@ class EscalationTargetSelectionTest(unittest.TestCase):
                 candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
                 weights={"low": weight, "top": weight},
             )
-            self.assertEqual(targets, [0.002, 0.010])
+            self.assertEqual(targets, [None, None])
+            goal = optimize.Goal(
+                names=["low", "top"], in_usd=[1.0, 5.0], out_usd=[1.0, 5.0],
+                escalation_usd=targets, quota=[1.0, 1.0],
+            )
+            for value in goal.objective():
+                self.assertFalse(math.isnan(value) or math.isinf(value))
 
 
 class ObjectiveQuotaTest(unittest.TestCase):
@@ -835,6 +854,43 @@ class ObjectiveQuotaTest(unittest.TestCase):
         # so the candidate's quota governs the whole expected cost.
         self.assertEqual(target.objective(), [2.0 / 0.5 * 3.0])
 
+    def test_a_self_retry_is_billed_at_the_rungs_own_governed_run_cost(self):
+        # A None cell marks a rung retried on itself: the retry is
+        # re-served on the same rung, so the same quota scarcity governs it.
+        # Without the multiplier the self-retry reads as if the draining
+        # quota did not apply to the retry at all -- cheaper than any
+        # governed price of the same re-run (Graphify 2027-01-01).
+        target = goal(
+            names=["top"],
+            in_usd=[1.0],
+            out_usd=[1.0],
+            success=[0.5],
+            escalation_usd=[None],
+            quota=[3.0],
+        )
+        # run 2.0 * 3.0 + failure share 0.5 * (run 2.0 * 3.0) = 9.0; the
+        # ungoverned multiplier would have read 7.0.
+        self.assertEqual(target.objective(), [9.0])
+        # The ungoverned report prices the retry at the rung's list price.
+        self.assertEqual(target.expected(), [2.0 + 0.5 * 2.0])
+
+    def test_a_float_cell_equal_to_the_run_bill_is_not_a_self_retry(self):
+        # Price equality must not infer the self-retry: a real promotion
+        # band's governed bill can coincide with the failed rung's run
+        # bill, and the retry is paid to the target model, never re-priced
+        # through the failed rung's quota.
+        target = goal(
+            names=["low", "high"],
+            in_usd=[2.0, 2.0],
+            out_usd=[0.0, 0.0],
+            success=[0.5, 1.0],
+            escalation_usd=[2.0, None],
+            quota=[3.0, 1.0],
+        )
+        # low: run 2.0 * 3.0 + 0.5 * target bill 2.0 (NOT x3) = 7.0.
+        # high: run 2.0 * 1.0 + 0.0 = 2.0.
+        self.assertEqual(target.objective(), [7.0, 2.0])
+
 
 class RunUsdNoneGuardTest(unittest.TestCase):
     """A None price fails at construction, never inside expected()."""
@@ -844,6 +900,55 @@ class RunUsdNoneGuardTest(unittest.TestCase):
             goal(in_usd=[None])
         with self.assertRaises(TypeError):
             goal(out_usd=[None])
+
+
+@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis is not installed")
+class SelfRetryPricingPropertyTest(unittest.TestCase):
+    """The None marker, never price equality, decides self-retry pricing."""
+
+    @settings(deadline=None, max_examples=100)
+    @given(
+        run=st.floats(min_value=0.01, max_value=100.0),
+        success=st.floats(min_value=0.05, max_value=1.0),
+        multiplier=st.one_of(
+            st.none(),
+            st.just(float("inf")),
+            st.floats(min_value=1.0, max_value=50.0),
+        ),
+        target_bill=st.floats(min_value=0.0, max_value=1000.0),
+    )
+    def test_self_retry_pricing_invariants(
+            self, run, success, multiplier, target_bill):
+        def objective_for(cell_value):
+            target = optimize.Goal(
+                names=["rung"], in_usd=[run], out_usd=[0.0],
+                success=[success], quota=[multiplier],
+                escalation_usd=[cell_value],
+            )
+            return target.objective()[0]
+
+        if multiplier is None or multiplier == float("inf"):
+            # A barred rung's coefficient is 0.0 whatever the cell holds:
+            # no marker value can leak a nan or an infinity into the solver.
+            self.assertEqual(objective_for(None), 0.0)
+            self.assertEqual(objective_for(target_bill), 0.0)
+            return
+        # The marker bills the self-retry at the rung's own governed run
+        # cost -- the same quota scarcity governs a re-run of the rung.
+        self.assertAlmostEqual(
+            objective_for(None), run * multiplier * (2.0 - success),
+            places=6)
+        # A float cell is the target band's governed bill: the failed
+        # rung's multiplier never touches it -- not even when the bill
+        # happens to equal the run bill (price equality is not identity).
+        self.assertAlmostEqual(
+            objective_for(target_bill),
+            run * multiplier + (1.0 - success) * target_bill,
+            places=6)
+        # The single-retry self pricing never exceeds the legacy
+        # retry-until-success pricing of the same rung: (2 - s) <= 1/s.
+        self.assertLessEqual(
+            objective_for(None), run * multiplier / success + 1e-9)
 
 
 if __name__ == "__main__":

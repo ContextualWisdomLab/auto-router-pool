@@ -57,8 +57,8 @@ Three pieces, each measured, none a constant:
    cheapest rung that measures strictly above it — every construct
    coordinate at least as strong, at least one stronger by that
    coordinate's own measured resolution (`assign.dimensional_resolution`).
-   A rung with nothing above it is its own target. The target's bill is
-   passed to the role program as the new `escalation_usd` column, and
+   A rung with nothing above it holds the `None` self-retry marker. The
+   column is passed to the role program as `escalation_usd`, and
    `optimize.Goal.expected()` prices a candidate as
 
        run + (1 - success) * escalation_target
@@ -68,6 +68,19 @@ Three pieces, each measured, none a constant:
    *promotion its failures actually buy*, so a reliable rung one band up
    wins on measured money. Without the column the legacy form is kept
    byte for byte.
+
+   The marker is a marker, never a price. A `None` cell tells the
+   objective that the retry is re-served on the rung itself, so the retry
+   bill is the rung's own quota-governed run cost (`run * quota`) — the
+   same scarcity governs a re-run of the failed rung. Billing the
+   self-retry at a bare price (the fallback the first draft used) made a
+   rung under a draining quota read cheaper than any governed price of
+   its own re-run; and a float cell equal to the run bill is still a
+   real target bill, so the objective never infers the self-retry from
+   price equality. The marker also keeps the column finite: the
+   quota-barred eligibility marker can no longer leak in as `inf` and
+   turn the objective into `(1 - success) * inf` (`nan` when the rung
+   never failed).
 
 Every quantity is measured: the promotion step from the ladder, the
 resolution from the roster's own adjacent-rung gaps, the failure share
@@ -95,9 +108,19 @@ Two defects were found and fixed while verifying the implementation:
   nothing measures above the rung (the pool's top band).
 - the padded cells of a short `escalation_usd` column were filled with
   `0.0` and then conflated with a *measured* zero target (a free
-  promoted band) via the truthiness test. Padding now uses an explicit
-  marker, so a measured 0.0 target stays 0.0 and only a missing cell
-  falls back to the rung's own bill.
+  promoted band) via the truthiness test. Padding now uses the explicit
+  `None` self-retry marker, so a measured 0.0 target stays 0.0 and only
+  a missing cell is priced as a self-retry.
+- selection-bar relaxation re-admitted a rung whose only bar was the
+  unmeasured quota without re-pricing the column, so the rebuilt program
+  kept pricing failures against the bands that were barred when the
+  column was computed. The relaxation now recomputes `escalation_usd`
+  with the relaxed weights and the post-relaxation promotion bands
+  (only zero-success, unavailable and unpriced rungs stay excluded as
+  targets) before `rebuild` runs, on the roster's measured construct
+  coordinates — the spec's `floors` may already have been emptied by the
+  quality-floor relaxation, and the column compares rung vectors, not
+  floor values.
 
 ## Operational receipt (end-to-end, `assign.roles`)
 
@@ -113,7 +136,7 @@ column removed (legacy semantics):
 | cheap-flaky / medium, index 40 | 0.0020 | 0.50 (50/100) | 0.0100 (top/medium) | 0.0040 | 0.0070 |
 | cheap-solid / medium, index 40 | 0.0055 | 1.00 (50/50) | 0.0100 (top/medium) | 0.0055 | 0.0055 |
 | top / medium, index 60 | 0.0100 | 1.00 (50/50) | 0.0200 (top/max) | 0.0100 | 0.0100 |
-| top / max, index 80 | 0.0200 | 1.00 (50/50) | own 0.0200 | 0.0200 | 0.0200 |
+| top / max, index 80 | 0.0200 | 1.00 (50/50) | self-retry (`None`) | 0.0200 | 0.0200 |
 
 The programs returned different pools: with the escalation column the
 `primary` role is `cheap-solid` and `budget` is `cheap-solid`; under
