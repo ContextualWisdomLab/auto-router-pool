@@ -79,12 +79,13 @@ CONSTRUCTS = {
     # - mmlu-pro: broad knowledge, same HF v2 board.
     # - bbh: multi-step reasoning, same HF v2 board.
     # - longbench-v2: long-context comprehension (8k-2M word documents),
-    #   mapped to reasoning as a comprehension task over extended context.
+    #   evidence-only -- its construct has no tier dimension, so it is recorded
+    #   but never admits a rung.
     # - multi-challenge: multi-turn instruction following and context retention.
-    # Each maps directly to an existing construct; none introduces a new
-    # dimension or merges existing ones.
+    # All except longbench-v2 map directly to an existing construct; none
+    # introduces a new tier dimension or merges existing ones.
     "spof-bench": "agentic",
-    "longbench-v2": "reasoning",
+    "longbench-v2": "longbench-v2",
     "multi-challenge": "instruction",
     "ifeval": "instruction",
     "mmlu-pro": "knowledge",
