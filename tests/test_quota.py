@@ -116,6 +116,44 @@ class ScarcityTest(unittest.TestCase):
         )
         self.assertIsNone(scarcity(None, now=NOW))
 
+    def test_sub_day_window_past_allowance_bound_is_out(self):
+        # 2027-01-01: Claude five_hour window 67% used two hours into
+        # five (bound: elapsed share 40% plus 0.35h headroom = 47%).
+        # Price alone cannot stop the drain in a tier only governed
+        # models clear, so past the bound the model is out (x = 0)
+        # until the elapsed share catches up.
+        reading = QuotaReading(
+            remaining=0.33, reset_at=NOW + 3 * 3600, window=5 * 3600)
+        self.assertEqual(scarcity(reading, now=NOW), float("inf"))
+        curve = allowance_curve(reading, now=NOW)
+        self.assertAlmostEqual(curve["bound"], 0.47, places=9)
+
+    def test_sub_day_window_inside_bound_prices_pace_and_burn(self):
+        # 40% used two hours into five is on trajectory: pace and
+        # burn both read 1, so the window charges list price. A
+        # sub-day window holds no daily budgets to spread.
+        reading = QuotaReading(
+            remaining=0.60, reset_at=NOW + 3 * 3600, window=5 * 3600)
+        self.assertAlmostEqual(scarcity(reading, now=NOW), 1.0, places=9)
+
+    def test_sub_day_bound_releases_as_elapsed_share_catches_up(self):
+        # The same 67% used three hours into five is exactly on the
+        # bound (60% elapsed plus headroom): finite again, priced by
+        # the measured burn, with no reset needed to release it.
+        reading = QuotaReading(
+            remaining=0.33, reset_at=NOW + 2 * 3600, window=5 * 3600)
+        value = scarcity(reading, now=NOW)
+        self.assertLess(value, float("inf"))
+        self.assertGreater(value, 1.0)
+
+    def test_sub_day_surplus_near_reset_is_not_confiscated(self):
+        # 90% used with half an hour left is inside the bound
+        # (90% elapsed plus headroom): the remainder stays usable
+        # instead of being withheld until reset.
+        reading = QuotaReading(
+            remaining=0.10, reset_at=NOW + 1800, window=5 * 3600)
+        self.assertLess(scarcity(reading, now=NOW), float("inf"))
+
     def test_unmeasured_governed_inherits_pool_maximum_never_unlimited(self):
         readings = {
             "draining": QuotaReading(remaining=0.04, reset_at=NOW + 6.63 * 86400, window=WEEK),

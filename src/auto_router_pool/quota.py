@@ -97,8 +97,29 @@ forecast is priced: the pace multiplier is raised by the ratio of
 today's spent share to the forecast share (floored forecast, capped
 factor), so a model burning its budget in a trough hour is charged for
 the peak hour it is starving, and the charge relaxes as the forecast
-catches up. Sub-day windows have no intraday curve; their allowance
-is the whole window as before.
+catches up.
+
+Amendment 2027-01-01 (sub-day windows): a window shorter than a day
+-- Claude's five-hour session window is the measured case -- used to
+have no allowance curve at all; its allowance was the whole window,
+so only pace/burn pricing applied. On 2027-01-01 the five-hour
+window (18:00-23:00 KST) went 67% used at 20:04, 98% at 20:30 and
+100% at 20:50 while the weekly window still had 16% left: a
+mid-window lockout the weekly curve cannot see, and a price cannot
+prevent it in tiers only governed models clear, least of all when
+weekly scarcity already saturates the multiplier cap and masks the
+sub-day signal in the max over windows. A sub-day window therefore
+gets an allowance bound of its own: cumulative use may not exceed
+the elapsed share of the window plus a burst headroom of
+SUBDAY_HEADROOM_SECONDS of sustainable burn. Past the bound
+scarcity is infinite, the same x = 0 row as a measured zero
+remaining, until the elapsed share catches up or the window resets.
+Unlike the weekly hard block this replaced, the bound releases
+continuously within hours, and what it preserves is the remainder
+of the window -- for the evening peak and for direct use of the
+same subscription -- instead of a lockout until reset. The bound
+reaches the whole window before reset, so no quota is confiscated;
+it is paced, not withheld. Weekly windows keep elastic pricing.
 
 A governed model with no measurement is never assumed unlimited. It is
 charged the largest measured scarcity in the pool; when nothing in the pool
@@ -197,6 +218,11 @@ DEMAND_PROFILE_KST = (
 _KST_OFFSET = 9 * 3600.0
 # Forecast error the bound tolerates, as a share of one daily budget.
 INTRADAY_HEADROOM = 0.35
+# Burst allowance ahead of the elapsed share in a sub-day window, in
+# seconds of sustainable burn (0.35 hours): a tick measures, plans and
+# publishes over tens of minutes, so the bound tolerates that much
+# drain ahead of trajectory before it binds, and no more.
+SUBDAY_HEADROOM_SECONDS = INTRADAY_HEADROOM * 3600.0
 # The ahead-of-forecast price factor never exceeds this: burn already
 # prices a sustained drain, and an unbounded factor would double-count.
 INTRADAY_FACTOR_CAP = 8.0
@@ -254,9 +280,14 @@ def allowance_curve(reading: QuotaReading | None,
         return None
     day = 86400.0
     if window < day:
+        # Sub-day allowance bound: elapsed share plus burst headroom.
+        # forecast_share is the elapsed share itself; demand inside
+        # a five-hour window is not forecast separately.
         return {"day_index": 0, "daily_budget": 1.0,
                 "forecast_share": min(1.0, max(0.0, elapsed / window)),
-                "bound": 1.0, "daily_cap": 1.0}
+                "bound": min(1.0, (max(0.0, elapsed)
+                                   + SUBDAY_HEADROOM_SECONDS) / window),
+                "daily_cap": 1.0}
     day_index = int(math.floor(max(elapsed, 0.0) / day))
     daily_budget = day / window
     day_start = (float(reading.reset_at) - float(reading.window)
@@ -338,10 +369,12 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
             return None
         elapsed = window - horizon
         used = 1.0 - remaining
-        # The daily allowance is a bound, not a price: cumulative use
-        # past (days elapsed + 1) daily budgets is out until the next
-        # day opens, however the floors are set. A sub-day window's
-        # allowance is the whole window, so only zero remaining binds.
+        # The allowance is a bound, not a price: cumulative use past
+        # the curve is out until the curve catches up, however the
+        # floors are set. Weekly windows price the overshoot
+        # elastically (below); a sub-day window binds hard, because
+        # its bound releases within hours and a finite price cannot
+        # stop a mid-window lockout in a tier nothing else clears.
         day = 86400.0
         # The allowance opens along the forecast demand curve: the
         # bound is the daily cap scaled by the profile mass elapsed
@@ -350,6 +383,8 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         curve = allowance_curve(reading, now=moment)
         allowance = curve["bound"] if curve else min(
             1.0, (math.floor(max(elapsed, 0.0) / day) + 1) * day / window)
+        if used > allowance + 1e-9 and window < day:
+            return math.inf
         overshoot_factor = 1.0
         if used > allowance + 1e-9 and window >= day:
             # Elastic control past the curve: no hard block. The price
