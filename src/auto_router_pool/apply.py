@@ -82,21 +82,45 @@ def _deployment_efforts(info: dict) -> set[str] | None:
     if info.get("supports_reasoning") is False:
         return set()
     params = info.get("supported_openai_params")
-    if isinstance(params, list) and params and "reasoning_effort" not in {
-        str(item) for item in params
-    }:
-        # Explicit negative provider evidence: this deployment rejects the
-        # parameter entirely, whatever ladder a catalogue copied onto it.
-        # An empty set is not "unconstrained". An absent or empty params
-        # list is "no declaration", not negative evidence, so it stays
-        # unconstrained.
+    claimed = (
+        isinstance(params, list) and params
+        and "reasoning_effort" in {str(item) for item in params}
+    )
+    if isinstance(params, list) and params and not claimed:
         return set()
     levels = info.get("reasoning_effort_levels")
     if isinstance(levels, list):
         # An explicit empty list is measured negative evidence, not absence.
-        return {
+        rungs = {
             str(level) for level in levels if isinstance(level, str) and level
         }
+        if not rungs:
+            return set()
+        # A non-empty ladder is one deployment's evidence, not the whole
+        # truth about it: a positive per-rung flag proves a rung the ladder
+        # omitted just as it does in the no-ladder branch below. Unioning
+        # before the group intersection keeps a rung every deployment
+        # actually proved from being dropped because one ladder omitted it.
+        rungs |= {
+            rung for rung, flag in EFFORT_FLAGS.items() if info.get(flag) is True
+        }
+        return rungs
+    # A deployment that actively claims the parameter but proves no rung must
+    # not be treated as unconstrained: no effort is proven safe for it, so it
+    # must not be sent ``reasoning_effort`` at all. Azure, for example,
+    # rejects the parameter outright for some DeepSeek-V4 deployments. A
+    # positive per-rung capability flag is measured evidence even without a
+    # catalogue ladder: ``supports_low_reasoning_effort`` proves ``low`` the
+    # same way the group pass below reads it. A deployment with no claim at
+    # all stays unconstrained (unmeasured), so a sibling's ladder still
+    # defines the group.
+    if claimed:
+        proven = {
+            rung for rung, flag in EFFORT_FLAGS.items() if info.get(flag) is True
+        }
+        if proven:
+            return proven
+        return set()
     return None
 
 

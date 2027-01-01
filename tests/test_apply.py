@@ -7,6 +7,13 @@ from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:  # pragma: no cover - exercised in CI
+    _HAS_HYPOTHESIS = False
+
 TIERS = {tiers.T_SIMPLE: ["small", "large"]}
 
 
@@ -805,6 +812,226 @@ class ClassifierTest(unittest.TestCase):
             apply.effort_supports([vetoed])["vetoed"], {"minimal", "low"})
         self.assertEqual(
             apply.classifier_reasoning_effort([vetoed], "vetoed"), "minimal")
+
+    def test_claims_reasoning_but_proves_no_rung_is_not_sent(self):
+        """Azure DeepSeek-V4-Flash: supports reasoning but proves no rung.
+
+        A deployment that claims ``supports_reasoning`` yet declares no
+        ``reasoning_effort_levels`` must not be treated as unconstrained: no
+        effort is proven safe for it, so ``reasoning_effort`` is never sent
+        and the router is refused rather than publishing a rung the provider
+        rejects as an unsupported parameter.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+            ),
+        ]
+        self.assertEqual(apply.effort_supports(rows)["small"], set())
+        self.assertIsNone(apply.classifier_reasoning_effort(rows, "small"))
+        for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertTrue(
+                apply._forbids_reasoning_effort_value(rows, "small", value))
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_value_absent_from_the_proven_ladder_is_not_sent(self):
+        """Azure DeepSeek-V4.1-Flash-1017 rejects ``medium`` (issue #303).
+
+        A stale catalogue ladder listing ``medium`` must not override the
+        proven supported set: an effort outside it is forbidden and the router
+        is refused rather than publishing the rejected value.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+                reasoning_effort_levels=["none", "low", "high", "max"],
+            ),
+        ]
+        self.assertEqual(
+            apply.effort_supports(rows)["small"], {"none", "low", "high", "max"})
+        self.assertTrue(
+            apply._forbids_reasoning_effort_value(rows, "small", "medium"))
+        self.assertFalse(
+            apply._forbids_reasoning_effort_value(rows, "small", "low"))
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "medium")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_positive_flags_prove_rungs_when_the_claim_has_no_ladder(self):
+        """Claim + no ladder + positive flags honours exactly those rungs.
+
+        A deployment that claims ``reasoning_effort`` without a
+        ``reasoning_effort_levels`` ladder used to drop even the rungs its
+        positive ``supports_*_reasoning_effort`` flags prove. The flags are
+        measured evidence, so those rungs are admitted and everything else
+        stays refused.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+                supports_low_reasoning_effort=True,
+                supports_max_reasoning_effort=True,
+            ),
+        ]
+        self.assertEqual(apply.effort_supports(rows)["small"], {"low", "max"})
+        self.assertFalse(apply._forbids_reasoning_effort_value(rows, "small", "low"))
+        self.assertFalse(apply._forbids_reasoning_effort_value(rows, "small", "max"))
+        for value in ("none", "minimal", "medium", "high", "xhigh"):
+            self.assertTrue(
+                apply._forbids_reasoning_effort_value(rows, "small", value))
+
+    def test_claim_without_ladder_and_negative_flags_proves_nothing(self):
+        """The Azure #303 case stays refused: no ladder, no positive flag.
+
+        A negative flag is evidence against its rung, never for anything, so
+        the claim still proves no rung and ``reasoning_effort`` is never sent.
+        """
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model(
+                "small",
+                400000,
+                supported_openai_params=["reasoning_effort"],
+                supports_reasoning=True,
+                supports_low_reasoning_effort=False,
+            ),
+        ]
+        self.assertEqual(apply.effort_supports(rows)["small"], set())
+        for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertTrue(
+                apply._forbids_reasoning_effort_value(rows, "small", value))
+
+    def test_flag_proven_rungs_still_intersect_across_the_group(self):
+        """Flags add a rung only when every deployment of the group proves it."""
+        flagged = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            supports_low_reasoning_effort=True,
+        )
+        laddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            reasoning_effort_levels=["low", "high"],
+        )
+        self.assertEqual(
+            apply.effort_supports([flagged, laddered])["small"], {"low"})
+        silent = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+        )
+        # A flagged rung must not survive a sibling that proves nothing.
+        self.assertEqual(
+            apply.effort_supports([flagged, silent])["small"], set())
+
+    def test_ladder_omitting_a_flag_proven_rung_keeps_that_rung(self):
+        """A ladder does not erase the rungs its own deployment's flags prove.
+
+        One deployment declares a ladder that omits ``low`` while its
+        ``supports_low_reasoning_effort`` flag proves ``low``; a sibling claims
+        the parameter with no ladder and the same positive flag. The ladder
+        used to be returned alone, so the group intersection collapsed to
+        empty and the tier lost its solved effort entirely. Each deployment's
+        non-empty ladder must be combined with that deployment's positive
+        flag evidence before the group intersection.
+        """
+        laddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            reasoning_effort_levels=["high"],
+            supports_low_reasoning_effort=True,
+        )
+        unladddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(laddered["model_info"]), {"high", "low"})
+        self.assertEqual(
+            apply.effort_supports([laddered, unladddered])["small"], {"low"})
+
+    def test_explicit_empty_ladder_still_proves_nothing(self):
+        """An explicit empty ladder is negative evidence even with a flag.
+
+        ``reasoning_effort_levels: []`` refutes the ladder, so the rungs stay
+        empty and the group intersection keeps refusing ``reasoning_effort``;
+        a positive flag must not resurrect the deployment the empty ladder
+        refuted.
+        """
+        emptied = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            reasoning_effort_levels=[],
+            supports_low_reasoning_effort=True,
+        )
+        unladddered = model(
+            "small",
+            400000,
+            supported_openai_params=["reasoning_effort"],
+            supports_reasoning=True,
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(emptied["model_info"]), set())
+        self.assertEqual(
+            apply.effort_supports([emptied, unladddered])["small"], set())
+
+    def test_unclaimed_params_still_prove_nothing(self):
+        """A deployment that does not claim ``reasoning_effort`` stays empty."""
+        unclaimed = model(
+            "small",
+            400000,
+            supported_openai_params=["temperature"],
+            supports_reasoning=True,
+            reasoning_effort_levels=["high"],
+            supports_low_reasoning_effort=True,
+        )
+        self.assertEqual(apply._deployment_efforts(unclaimed["model_info"]), set())
+        self.assertEqual(apply.effort_supports([unclaimed])["small"], set())
+
+    def test_unmeasured_deployment_stays_unconstrained(self):
+        """A deployment with no reasoning metadata keeps previous behaviour.
+
+        Only a deployment that actively claims reasoning support is tightened;
+        an entirely unmeasured group remains unconstrained so a catalogue that
+        does not declare a ladder keeps its previous behaviour.
+        """
+        rows = [model("small", 400000)]
+        self.assertNotIn("small", apply.effort_supports(rows))
+        self.assertFalse(
+            apply._forbids_reasoning_effort_value(rows, "small", "medium"))
 
     def test_verify_drift_catches_stale_classifier_reasoning_effort_readback(self):
         reasoning_model = model("budget", 400000)
@@ -2803,6 +3030,84 @@ class RoutingCheckCatalogTest(unittest.TestCase):
         self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
         plain = apply.routing_check(StubClient(), router_names=("auto-router",))
         self.assertTrue(plain["ok"], plain)
+
+
+if _HAS_HYPOTHESIS:  # pragma: no cover - hypothesis is a dev dependency
+
+    _RUNGS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    class EffortSupportPropertyTest(unittest.TestCase):
+        @given(
+            supports_reasoning=st.booleans(),
+            levels=st.one_of(
+                st.none(),
+                st.lists(st.sampled_from(_RUNGS), unique=True),
+            ),
+            claimed=st.booleans(),
+            flags=st.dictionaries(
+                st.sampled_from(sorted(apply.EFFORT_FLAGS.values())),
+                st.sampled_from([True, False, None]),
+                max_size=len(apply.EFFORT_FLAGS),
+            ),
+        )
+        @settings(max_examples=300)
+        def test_effort_support_is_exactly_the_proven_rung_set(
+            self, supports_reasoning, levels, claimed, flags
+        ):
+            """Property: a rung is admitted only when proven (issue #303).
+
+            ``effort_supports`` admits exactly the declared ladder for a
+            deployment that claims reasoning support, the rungs proven by
+            positive per-rung capability flags when the claim carries no
+            ladder, admits nothing when it actively claims the parameter but
+            proves no rung, and stays unconstrained for a deployment with no
+            claim at all. An unsupported ``reasoning_effort`` value is
+            therefore never admitted.
+            """
+            info = {
+                "reasoning_effort_levels": levels,
+                "supports_reasoning": supports_reasoning,
+                **flags,
+            }
+            if claimed:
+                info["supported_openai_params"] = ["reasoning_effort"]
+            rows = [{"model_name": "m", "model_info": info}]
+            supports = apply.effort_supports(rows).get("m")
+            if supports_reasoning is False:
+                expected = set()
+            elif levels is not None:
+                # An explicit empty ladder is measured negative evidence,
+                # not absence: no rung is proven by the ladder itself.
+                if not levels:
+                    expected = set()
+                else:
+                    # A non-empty ladder is combined with this deployment's
+                    # positive flag evidence before the group intersection
+                    # (issue #303): a flag-proven rung the ladder omits still
+                    # counts toward this deployment's proven set.
+                    expected = set(levels)
+                    expected |= {
+                        rung
+                        for rung, flag in apply.EFFORT_FLAGS.items()
+                        if flags.get(flag) is True
+                    }
+            elif claimed:
+                expected = {
+                    rung
+                    for rung, flag in apply.EFFORT_FLAGS.items()
+                    if flags.get(flag) is True
+                }
+            else:
+                expected = None
+            if expected is None:
+                assert "m" not in apply.effort_supports(rows)
+                return
+            for rung, flag in apply.EFFORT_FLAGS.items():
+                if flags.get(flag) is False:
+                    expected.discard(rung)
+                elif expected and flags.get(flag) is True:
+                    expected.add(rung)
+            assert supports == expected, (supports, expected)
 
 
 if __name__ == "__main__":
