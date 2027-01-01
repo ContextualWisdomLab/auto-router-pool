@@ -242,8 +242,8 @@ class UnavailableCapacityTest(unittest.TestCase):
 
     def test_unavailable_group_is_not_the_default(self):
         from auto_router_pool import pool
-        strong = {"low": {"index": 20, "input": 1, "output": 1}}
-        weak = {"low": {"index": 12, "input": 0.1, "output": 0.1}}
+        strong = {"low": {"index": 20, "in": 1, "out": 1}}
+        weak = {"low": {"index": 12, "in": 0.1, "out": 0.1}}
         picked, note = pool.pick_default(
             [], {"gpt-6-luna": weak, "gemini-3.5-flash-lite": strong},
             ["gpt-6-luna", "gemini-3.5-flash-lite"],
@@ -254,7 +254,7 @@ class UnavailableCapacityTest(unittest.TestCase):
 
     def test_all_unavailable_makes_the_default_slot_infeasible(self):
         from auto_router_pool import pool
-        variants = {"low": {"index": 20, "input": 1, "output": 1}}
+        variants = {"low": {"index": 20, "in": 1, "out": 1}}
         picked, note = pool.pick_default(
             [], {"gpt-6-luna": variants, "other": variants},
             ["gpt-6-luna"],

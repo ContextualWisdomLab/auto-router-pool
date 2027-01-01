@@ -1449,21 +1449,22 @@ def _measure_capabilities(client, name: str, identifier: str,
         # deletion. The named route is stored only when attributed to this row.
         return {"non_chat": route, "reason": reason, "served": served_id}
     if not ok:
+        warn_on_400 = reason == "unavailable_400"
         if reason != "unavailable_404":
-            return {"remove": False, "reason": reason}
+            return {"remove": False, "reason": reason, "warn_on_400": warn_on_400}
         # Pinning the probe to the deployment id only confirms the 404 when
         # that id is not another group's name (the gateway would route the
         # pinned probe to that group). The row's own group name is the name
         # already probed, so an id equal to it is confirmed by re-probing.
-        if not isinstance(identifier, str) or identifier in (
+        if identifier in (
             set(group_names or ()) - {name}
         ):
-            return {"remove": False, "reason": "unconfirmed_404"}
+            return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
         for _ in range(2):
-            _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
+            _, pinned_reason, _, _ = probe_chat_refusal(client, str(identifier))
             if pinned_reason != "unavailable_404":
-                return {"remove": False, "reason": "unconfirmed_404"}
-        return {"remove": True, "reason": reason}
+                return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
+        return {"remove": True, "reason": reason, "warn_on_400": False}
     effort = effort_probe(client, name)
     measured: dict = {
         "levels": effort["levels"],
@@ -1655,9 +1656,14 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
             results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))
             continue
         if "levels" not in measured:
-            # A rate limit or an outage: the next run asks again.
-            results.append({"model": name, "action": "capabilities",
-                            "detail": f"deferred_{measured['reason']}"})
+            # A rate limit or an outage: the next run asks again. A 400 can be
+            # a provider's phrasing of a withdrawal, so the record carries the
+            # warning flag instead of dropping it with the measured result.
+            record = {"model": name, "action": "capabilities",
+                      "detail": f"deferred_{measured['reason']}"}
+            if measured.get("warn_on_400"):
+                record["warn_on_400"] = True
+            results.append(record)
             continue
         results.append(_store_capabilities(client, name, identifier, measured))
     return results
