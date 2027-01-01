@@ -637,20 +637,21 @@ class ExpectedWithEscalationTest(unittest.TestCase):
 
     def test_short_escalation_column_with_explicit_zero(self):
         # A short escalation_usd column [0.0] with two candidates: the
-        # first cell is an explicit 0.0 (free promoted band), the second
-        # is padded with the rung's own bill. The explicit 0.0 must NOT
-        # be treated as missing data.
+        # first cell is an explicit 0.0 target on a model with nonzero own
+        # bill (distinguishing explicit zero from missing-data fallback),
+        # the second cell is padded with the rung's own bill.
         target = goal(
             names=["free", "paid"],
-            in_usd=[0.0, 2.0],
-            out_usd=[0.0, 2.0],
+            in_usd=[1.0, 2.0],
+            out_usd=[1.0, 2.0],
             success=[0.5, 0.5],
             dims={"intel": [40.0, 60.0]},
             escalation_usd=[0.0],
         )
-        # free: 0.0 own bill + 0.5 failure share * 0.0 target = 0.0.
+        # free: 2.0 own bill + 0.5 failure share * 0.0 explicit target = 2.0.
+        # A missing-data interpretation would charge 2.0 + 0.5 * 2.0 = 3.0.
         # paid: 4.0 own bill + 0.5 failure share * 4.0 padded target = 6.0.
-        self.assertEqual(target.expected(), [0.0, 6.0])
+        self.assertEqual(target.expected(), [2.0, 6.0])
 
 
 class EscalationTargetSelectionTest(unittest.TestCase):
@@ -735,6 +736,49 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         )
         # The high effort of model-b should still be available as a target
         self.assertEqual(targets, [0.010, 0.010])  # Both escalate to top's bill
+
+    def test_a_rung_equal_on_one_axis_and_rising_on_another_is_a_target(self):
+        # (40, 40) / (40, 41) / (60, 60): b is equal on code and strictly
+        # rising on reason, so with resolution 0 b measures above a; a rung
+        # equal on every coordinate still never qualifies (covered above).
+        candidates = [
+            ("a", {"dims": {"code": 40.0, "reason": 40.0}, "in": 1.0, "out": 1.0}),
+            ("b", {"dims": {"code": 40.0, "reason": 41.0}, "in": 3.0, "out": 3.0}),
+            ("c", {"dims": {"code": 60.0, "reason": 60.0}, "in": 5.0, "out": 5.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("code", "reason"), {"code": 0.0, "reason": 0.0}, mix=self.MIX
+        )
+        # a escalates to b (cheapest strictly-above rung, 0.006 < 0.010);
+        # b escalates to c (a's reason 40 is below b's 41, so a is not above);
+        # c has nothing above it and holds its own bill.
+        self.assertEqual(targets, [0.006, 0.010, 0.010])
+
+    def test_target_bill_is_priced_through_the_quota_weight(self):
+        # A quota-governed target band is charged at its governed price:
+        # the multiplier rides the target rung's bill, not the failed rung's.
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("top", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+        ]
+        targets = assign.escalation_targets(
+            candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
+            weights={"low": 1.0, "top": 3.0},
+        )
+        # low's target is top's 0.010 bill priced through top's 3x quota
+        # multiplier; the own-bill fallback is priced through the own
+        # multiplier.
+        self.assertEqual(targets, [0.030, 0.030])
+
+
+class RunUsdNoneGuardTest(unittest.TestCase):
+    """A None price fails at construction, never inside expected()."""
+
+    def test_a_none_price_raises_at_construction_not_in_expected(self):
+        with self.assertRaises(TypeError):
+            goal(in_usd=[None])
+        with self.assertRaises(TypeError):
+            goal(out_usd=[None])
 
 
 if __name__ == "__main__":

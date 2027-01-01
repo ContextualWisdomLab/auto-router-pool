@@ -38,9 +38,11 @@ Three pieces, each measured, none a constant:
      a failure;
    - *promotion*: one tier step per failure, never re-selecting the
      failed (model, effort) combination;
-   - *promotion width*: one tier per failure;
-   - *retry cap*: two retries at the same tier, then the top published
-     tier. After the top tier is reached, further retries stay there.
+   - *retry cap*: the top published tier. A failure there holds the
+     request on that tier; nothing above it is invented.  The prompt
+     clause is the decision-layer instruction, not runtime enforcement:
+     the LP prices the promotion band (`escalation_targets`), and the
+     gateway's request path enforces the failed-combination exclusion.
 
 3. **Failure signal in the LP objective.** `assign.escalation_targets`
    reads the measured ladder and, for every candidate rung, finds the

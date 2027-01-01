@@ -1841,7 +1841,7 @@ class EscalationPromptTest(unittest.TestCase):
         self.assertIn("한 단계 위 tier", self.PROMPT)
 
     def test_the_prompt_states_the_retry_cap(self):
-        self.assertIn("재시도 상한 2회", self.PROMPT)
+        self.assertIn("최상위 tier가 재시도 상한입니다", self.PROMPT)
 
     def test_hold_instruction_when_failed_is_frontier(self):
         # When failed tier is FRONTIER (top text tier), the prompt should
@@ -1851,8 +1851,9 @@ class EscalationPromptTest(unittest.TestCase):
             tiers.T_CHAT,
             failed=tiers.FRONTIER
         )
-        # Should contain the hold instruction for FRONTIER
-        self.assertIn("최상위 tier인 " + tiers.FRONTIER + " 에서도 실패하면", prompt)
+        # Should contain the hold instruction naming the top published tier
+        self.assertIn(tiers.FRONTIER, prompt)
+        self.assertIn("는 최상위 tier이므로 거기서 실패하면", prompt)
         self.assertIn("더 이상 승급하지 않고 그 tier를 유지합니다", prompt)
         # Should NOT contain the promotion clause
         self.assertNotIn("한 단계 위 tier", prompt)
@@ -1869,7 +1870,7 @@ class EscalationPromptTest(unittest.TestCase):
         )
         # Should contain the hold instruction for current tier
         self.assertIn("현재 tier를 유지합니다", prompt)
-        self.assertIn("재시도 상한 2회", prompt)
+        self.assertIn("재시도 상한입니다", prompt)
         # Should NOT contain the promotion clause
         self.assertNotIn("한 단계 위 tier", prompt)
 

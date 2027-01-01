@@ -824,7 +824,6 @@ the pool minimises, and it has one unit:
 ```
 minimise   sum over roles of calls[role] * expected USD per answered request
 expected USD[c] = run[c] + (1 - success_rate[c]) * escalation_target[c]
-                 + (1 - success_rate[c])^2 * retry_cap_target[c]
                  (legacy form without an escalation column: run[c] / success_rate[c])
 s.t.       one candidate per role
            a model holds only one role
@@ -840,11 +839,10 @@ s.t.       one candidate per role
 promoted to -- the cheapest rung measuring strictly above `c` by the roster's
 own per-construct resolution, or `c`'s own bill when nothing measures above
 it. A request that fails is priced at the band the decision layer actually
-moves it to, not re-served on the failed rung.
-`retry_cap_target[c]` is the bill of the top published tier (the retry cap)
-used for the third and subsequent attempts. The model allows up to two
-same-tier retries before escalating to the next tier; after the top tier is
-reached, further retries stay at the top tier.
+moves it to, not re-served on the failed rung.  A rung with nothing above it
+falls back to its own bill (a failure there holds at the top band), so a
+target bill is always defined; only a caller that omits the escalation column
+entirely gets the legacy run/success form.
 
 The three bills are summed because they are the same unit, and they are still
 reported separately. Quality never enters the objective, so it can never be

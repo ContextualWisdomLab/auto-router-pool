@@ -499,7 +499,8 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
-def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None, unavailable=()) -> list[float]:
+def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None,
+                       unavailable=(), weights=None) -> list[float]:
     """Measured bill of the band a failed request on each candidate escalates to.
 
     The decision layer promotes a failed (model, effort) combination one
@@ -516,13 +517,27 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     missing coordinate falls back to zero, which makes "strictly above" read
     on the raw coordinates alone.
 
+    A rung counts as strictly above only when every coordinate is at least
+    as strong as the failed rung's, at least one coordinate clears the
+    measured resolution step, *and* at least one coordinate is strictly
+    greater than the rung's own value.  This keeps resolution=0 from
+    treating equal coordinates as a promotion.
+
     ``unavailable`` is a set of (name, effort) tuples identifying specific
     rungs that cannot serve as escalation targets. Using (name, effort) pairs
     instead of just names ensures that excluding one bad effort of a model does
     not hide its other, well-priced and supported efforts.
+
+    ``weights`` optionally maps a model group to its quota multiplier; the
+    target rung's bill (and the top-band own-bill fallback) is priced through
+    it, so a scarce target band is charged at its governed price.
     """
     resolutions = resolutions or {}
-    costs = [run_cost(rung, mix) for _, rung in candidates]
+    weights = weights or {}
+    costs = [
+        run_cost(rung, mix) * float(weights.get(name, 1.0))
+        for name, rung in candidates
+    ]
     targets: list[float] = []
     for index, (name, rung) in enumerate(candidates):
         own = _rung_vector(rung, dimensions)
@@ -541,6 +556,10 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
             if costs[other_index] is None:
                 continue
             if any(vector[d] < own[d] for d in dimensions):
+                continue
+            # A strictly rising score is required even when the measured
+            # resolution is zero: an equal coordinate is never a promotion.
+            if not any(vector[d] > own[d] for d in dimensions):
                 continue
             if not any(
                 vector[d] >= own[d] + float(resolutions.get(d, 0.0))
@@ -1444,6 +1463,10 @@ def roles(ladders: dict, previous: dict | None = None,
                               or not rung.get("price_measured", True)
                               or ((levels := (effort_support or {}).get(name)) is not None
                                   and rung.get("effort") not in levels)},
+                # The retry's bill is paid to the target band's model, so a
+                # quota-governed target is priced at its governed cost.
+                weights={name: quota_multiplier(name, quota)
+                         for name, _ in candidates},
             ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
