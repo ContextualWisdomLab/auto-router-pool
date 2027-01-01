@@ -33,6 +33,8 @@ except ModuleNotFoundError:  # Python 3.10, which the package still supports
 import urllib.error
 import urllib.request
 
+from .pool import feasible_output_cap
+
 APPROVED_ORIGINS = ('http://127.0.0.1:4000', 'http://127.0.0.1:18400')
 DEFAULT_PRICES_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json'
 
@@ -170,7 +172,13 @@ def metadata_models(public, metadata, prices=None, deployments=None, routers=Non
             'efforts': efforts,
             'default_effort': default_effort,
             'context': positive(row.get('max_input_tokens', info.get('context'))),
-            'output': positive(row.get('max_output_tokens', info.get('output'))),
+            # Never advertise an output window equal to the whole context:
+            # clients copy it into max_tokens and the provider rejects
+            # input plus output above the total context.
+            'output': feasible_output_cap(
+                positive(row.get('max_input_tokens', info.get('context'))),
+                positive(row.get('max_output_tokens', info.get('output'))),
+            ),
             'reasoning': info.get('reasoning') if type(info.get('reasoning')) is bool else None,
             'input_price': rate(price.get('input_cost_per_token', info.get('input_price'))),
             'output_price': rate(price.get('output_cost_per_token', info.get('output_price'))),

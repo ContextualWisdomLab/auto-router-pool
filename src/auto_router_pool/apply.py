@@ -13,7 +13,7 @@ from pathlib import Path
 from .capabilities import EFFORT_FLAGS
 from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
-from .pool import CHAT_MODES, decision_classifier, row_kind
+from .pool import CHAT_MODES, decision_classifier, feasible_output_cap, row_kind
 from . import contracts, policy
 from .tiers import (
     MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, contract_errors,
@@ -305,65 +305,77 @@ def _blocked(rows: list[dict], name: str) -> bool:
     )
 
 
-def context_cap(rows: list[dict], tiers: dict) -> int | None:
-    """Smallest declared input window among the models a router can select.
+def _member_capacities(rows: list[dict], tiers: dict):
+    """Per-member (input, feasible output) windows for tier members.
 
-    A router must never advertise more context than the weakest solver a tier can
-    hand a request to.  An undeclared window is unknown, so no safe floor can be
-    proven: return ``None`` instead of guessing a larger number.
+    Returns None when a member declares no input window: an undeclared
+    window is unknown, so no safe floor can be proven. The output side is
+    None per member when undeclared, and an output declared at or above
+    the whole context is replaced by its feasible cap (ADR 0047).
     """
-    capacities: dict[str, int] = {}
+    inputs: dict[str, int] = {}
+    outputs: dict[str, int] = {}
     interactive: set[str] = set()
     for row in rows:
         info = row.get("model_info") or {}
         if info.get("blocked"):
             continue
         name = row["model_name"]
-        # An image, video or embedding deployment never receives the routed chat
-        # request, so its window cannot bound what the router advertises.
+        # An image, video or embedding deployment never receives the routed
+        # chat request, so its window cannot bound what the router advertises.
         if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
             continue
         interactive.add(name)
         value = info.get("max_input_tokens")
         if type(value) is int and value > 0:
-            capacities[name] = min(capacities.get(name, value), value)
+            inputs[name] = min(inputs.get(name, value), value)
+        output = feasible_output_cap(value, info.get("max_output_tokens"))
+        if output is not None:
+            outputs[name] = min(outputs.get(name, output), output)
     names = {
         model for models in tiers.values() for model in models
         if model and model in interactive
     }
-    if not names or any(name not in capacities for name in names):
+    if not names or any(name not in inputs for name in names):
         return None
-    return min(capacities[name] for name in names)
+    return names, inputs, outputs
 
 
 def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
-    """Smallest declared output window among the models a router can select.
+    """Smallest feasible output window among the models a router can select.
 
-    The router must not advertise more output context than the weakest solver a
-    tier can hand a request to, mirroring :func:`context_cap` for the output
-    side.  An undeclared output window is unknown, so no safe floor can be
-    proven: return ``None`` instead of guessing a larger number.
+    The router must not advertise more output than the weakest solver a tier
+    can hand a request to. An undeclared output window is unknown, so no
+    safe floor can be proven: return None instead of guessing.
     """
-    capacities: dict[str, int] = {}
-    interactive: set[str] = set()
-    for row in rows:
-        info = row.get("model_info") or {}
-        if info.get("blocked"):
-            continue
-        name = row["model_name"]
-        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
-            continue
-        interactive.add(name)
-        value = info.get("max_output_tokens")
-        if type(value) is int and value > 0:
-            capacities[name] = min(capacities.get(name, value), value)
-    names = {
-        model for models in tiers.values() for model in models
-        if model and model in interactive
-    }
-    if not names or any(name not in capacities for name in names):
+    capacities = _member_capacities(rows, tiers)
+    if capacities is None:
         return None
-    return min(capacities[name] for name in names)
+    names, _inputs, outputs = capacities
+    if any(name not in outputs for name in names):
+        return None
+    return min(outputs[name] for name in names)
+
+
+def context_cap(rows: list[dict], tiers: dict) -> int | None:
+    """Advertised input window jointly feasible with the output cap.
+
+    Providers enforce input plus output against one total context, so the
+    input and output maxima cannot be advertised independently: a router
+    offering 163840 input and 65536 output hands its weakest member a
+    request it must reject. The advertised input therefore leaves room
+    for the advertised output inside every member total context. When no
+    output floor is proven, the input floor stands alone as before.
+    """
+    capacities = _member_capacities(rows, tiers)
+    if capacities is None:
+        return None
+    names, inputs, _outputs = capacities
+    output_cap = context_output_cap(rows, tiers)
+    if output_cap is None:
+        return min(inputs[name] for name in names)
+    feasible = min(inputs[name] - output_cap for name in names)
+    return feasible if feasible > 0 else None
 
 
 def context_drift(rows: list[dict], names=()) -> list[str]:

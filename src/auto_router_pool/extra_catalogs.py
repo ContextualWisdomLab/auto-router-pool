@@ -28,6 +28,7 @@ from . import client as client_mod
 from . import operator_bans
 from . import pricing
 from . import retirements
+from .pool import feasible_output_cap
 
 PRICE_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -2994,6 +2995,16 @@ def plan_credential_models(
             val = model.get(field) or price_limits.get(field)
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 info[field] = val
+        # An upstream catalogue can declare the whole context as the output
+        # window; registering that claim makes every request carrying it
+        # fail upstream, so the feasible cap is what gets written.
+        feasible = feasible_output_cap(
+            info.get("max_input_tokens"), info.get("max_output_tokens")
+        )
+        if feasible is not None:
+            info["max_output_tokens"] = feasible
+            if type(info.get("max_tokens")) is int and info["max_tokens"] > feasible:
+                info["max_tokens"] = feasible
         caps = model.get("capabilities") or []
         if isinstance(caps, list) and "tool_use" in caps:
             info["supports_function_calling"] = True

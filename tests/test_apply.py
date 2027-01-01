@@ -1833,7 +1833,9 @@ class ResponsesCapTest(unittest.TestCase):
         rows = [model("text", 200000, max_output_tokens=64000, mode="chat"),
                 model("resp", 8000, max_output_tokens=4000, mode="responses")]
         tier_map = {"T": ["text", "resp"]}
-        self.assertEqual(apply.context_cap(rows, tier_map), 8000)
+        # Jointly feasible: advertised input leaves room for the
+        # advertised output inside the weakest member total context.
+        self.assertEqual(apply.context_cap(rows, tier_map), 4000)
         self.assertEqual(apply.context_output_cap(rows, tier_map), 4000)
 
 

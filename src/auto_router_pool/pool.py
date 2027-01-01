@@ -13,7 +13,29 @@ from .assign import cost, split_cost
 # Version 4: the partial tier fill became cost-aware (ADR 0036). The
 # catalogue and policy values did not move, so without this bump the watch
 # fast path would keep serving the old objective plan until unrelated drift.
-ROUTING_POLICY_VERSION = 4
+# Version 5: advertised input and output caps are jointly feasible against
+# the weakest tier member total context, and an output window declared equal
+# to the whole context is capped before allocation (ADR 0047). Without the
+# bump the watch fast path would keep the old caps until unrelated drift.
+ROUTING_POLICY_VERSION = 5
+
+
+def feasible_output_cap(max_input, max_output):
+    """Output window a deployment can actually serve inside its context.
+
+    Providers enforce input plus output against one total context, so an
+    output window declared at or above the whole context (DeepSeek-V3.2
+    carried 163840 for both, against an Azure total of 131072) is not a
+    usable cap: any positive input at that output is rejected. The true
+    output ceiling is then unknown, so fall back to the conservative bound
+    the LM Studio sync already uses, a quarter of the context clamped to
+    [4096, 32768]. A declared output below the context is trusted as is.
+    """
+    if type(max_output) is not int or max_output <= 0:
+        return None
+    if type(max_input) is int and max_input > 0 and max_output >= max_input:
+        return min(max(max_input // 4, 4096), 32768)
+    return max_output
 
 
 def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:
