@@ -41,8 +41,11 @@ Three pieces, each measured, none a constant:
    - *retry cap*: the top published tier. A failure there holds the
      request on that tier; nothing above it is invented.  The prompt
      clause is the decision-layer instruction, not runtime enforcement:
-     the LP prices the promotion band (`escalation_targets`), and the
-     gateway's request path enforces the failed-combination exclusion.
+     the only failure signal this change implements is the LP's pricing
+     of the promotion band (`escalation_targets`). No request-path
+     recording or propagation of failed (model, effort) combinations
+     exists yet, so the exclusion is advisory at the decision layer and
+     priced at the LP; a later change may enforce it at the request path.
    Scope note: `tiers.contract()` builds one static prompt per router and
    therefore never passes the per-request `failed` argument — the
    `failed`-aware hold branches of `classifier_prompt` serve callers that

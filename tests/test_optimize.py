@@ -783,6 +783,27 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         )
         self.assertEqual(targets, [0.004, 0.004, 0.004])
 
+    def test_a_barred_rungs_own_fallback_bill_is_its_list_price(self):
+        # A None or infinite weight is a target-*eligibility* exclusion, never
+        # a retry bill: when nothing admissible measures above the rung, the
+        # retry stays on the rung itself and the target's bill is its own list
+        # price. An infinite marker leaking into the column would make the
+        # objective read ``(1 - success) * inf`` -- ``nan`` exactly when the
+        # rung never failed -- and the selection-bar relaxation re-admits a
+        # barred rung at the ungoverned multiplier without recomputing this
+        # column (live 2027-01-02: every pool candidate carried an unmeasured
+        # quota and the solver crashed on nan coefficients).
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("top", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+        ]
+        for weight in (None, float("inf")):
+            targets = assign.escalation_targets(
+                candidates, ("intel",), {"intel": 1.0}, mix=self.MIX,
+                weights={"low": weight, "top": weight},
+            )
+            self.assertEqual(targets, [0.002, 0.010])
+
 
 class ObjectiveQuotaTest(unittest.TestCase):
     """The run bill is charged at the candidate's quota, the retry at the target's."""

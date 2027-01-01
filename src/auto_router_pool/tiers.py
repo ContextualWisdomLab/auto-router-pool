@@ -2499,12 +2499,13 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
 
     The ``failed`` parameter of :func:`classifier_prompt` is intentionally
     not passed here: ``failed`` is per-request state (which tier a request
-    already failed on), while this contract is built once per router. The
-    per-request failure enforcement happens at the gateway request path and
-    through the LP's escalation pricing (:func:`assign.escalation_targets`),
-    not in the static classification prompt. The ``failed``-aware prompt
-    branches remain for callers that build per-request prompts with a known
-    failed tier.
+    already failed on), while this contract is built once per router. This
+    change implements no runtime enforcement of the failed-combination
+    exclusion: the failure signal enters the pool through the LP's escalation
+    pricing (:func:`assign.escalation_targets`), and the prompt's escalation
+    clause is an instruction to the decision layer, not an enforced
+    mechanism. The ``failed``-aware prompt branches remain for callers that
+    build per-request prompts with a known failed tier.
     """
     published = [tier for tier in tier_map if tier in definitions]
     fallback_tier = fallback_slot(

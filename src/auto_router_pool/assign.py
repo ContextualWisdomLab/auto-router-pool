@@ -578,8 +578,19 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
                 best = costs[other_index]
         if best is None:
             # Keep the failed rung's own bill when nothing measures above it;
-            # a rung with no measured price has no bill to charge.
-            best = costs[index] if costs[index] is not None else 0.0
+            # a rung with no measured price has no bill to charge. The bill
+            # is the rung's *list* price, never the quota-barred eligibility
+            # marker: the retry here is served by the rung itself, whose run
+            # term the objective already charges through the quota column,
+            # and a selection-bar relaxation re-admits a barred rung at the
+            # ungoverned multiplier without recomputing this column -- so an
+            # infinite marker leaking in would make the objective read
+            # ``(1 - success) * inf`` (``nan`` when the rung never failed).
+            if costs[index] is not None and math.isfinite(costs[index]):
+                best = costs[index]
+            else:
+                own_bill = run_cost(rung, mix)
+                best = float(own_bill) if own_bill is not None else 0.0
         targets.append(best)
     return targets
 

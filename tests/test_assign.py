@@ -1630,6 +1630,83 @@ class RolesTest(unittest.TestCase):
                                                       "runner_up", "budget")))
 
 
+class EscalationRoleProgramTest(unittest.TestCase):
+    """ADR 0048's operational receipt, end to end through ``assign.roles``.
+
+    One flaky cheap rung and one reliable rung at the same measured index,
+    below a top model two resolution steps up. The receipt's numbers are
+    pinned on the captured role program, the decision flip on the published
+    pool. Under the legacy ``run / success`` form the flaky rung reads 0.0040
+    and keeps the cheapest role, so this test fails without the escalation
+    column.
+    """
+
+    def setUp(self):
+        assign.set_token_mix({"in": 1000.0, "out": 1000.0})
+        self.addCleanup(assign.set_token_mix, {"in": 24.0, "out": 6.0})
+        assign.set_reasoning_multipliers(
+            {"low": 0.5, "high": 2.0, "xhigh": 3.0, "max": 3.0}
+        )
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+
+    @staticmethod
+    def _ladders():
+        def priced(pairs, cost):
+            return {effort: {"index": index, "in": cost[0], "out": cost[1]}
+                    for effort, index in pairs.items()}
+        return {
+            "cheap-flaky": priced({"medium": 40}, (0.001, 0.001)),
+            "cheap-solid": priced({"medium": 40}, (0.0035, 0.002)),
+            "top": priced({"medium": 60, "max": 80}, (0.005, 0.005)),
+        }
+
+    def test_the_receipt_table_and_the_decision_flip(self):
+        rates = {"cheap-flaky": {"rate": 0.50, "samples": 100}}
+        programs: dict = {}
+        choose = assign.optimize.choose_pool
+
+        def capture(candidates, *args, **kwargs):
+            programs.update(candidates)
+            return choose(candidates, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(self._ladders(), rates=rates)
+
+        goal = programs["budget"]
+        run = goal.run_usd()
+        self.assertAlmostEqual(run[0], 0.0020, places=6)
+        self.assertAlmostEqual(run[1], 0.0055, places=6)
+        self.assertAlmostEqual(run[2], 0.0100, places=6)
+        self.assertAlmostEqual(run[3], 0.0200, places=6)
+        self.assertEqual(goal.success, [0.5, 1.0, 1.0, 1.0])
+        # The promotion band is the top model's medium rung, then its max.
+        self.assertAlmostEqual(goal.escalation_usd[0], 0.0100, places=6)
+        self.assertAlmostEqual(goal.escalation_usd[1], 0.0100, places=6)
+        self.assertAlmostEqual(goal.escalation_usd[2], 0.0200, places=6)
+        self.assertAlmostEqual(goal.escalation_usd[3], 0.0200, places=6)
+        expected = goal.expected()
+        self.assertAlmostEqual(expected[0], 0.0070, places=6)
+        self.assertAlmostEqual(expected[1], 0.0055, places=6)
+        # The receipt's flip: the measured failure share priced at the
+        # promotion band (0.0070) overwhelms the cheap rung's price advantage.
+        # The legacy column read 0.0040 here and kept the flaky rung.
+        self.assertGreater(expected[0], expected[1])
+
+        # The reliable rung takes the cheapest role; the flaky rung leaves it.
+        self.assertEqual(required_assignment(chosen["budget"])[0], "cheap-solid")
+        # The top band is unchanged, as the receipt reports.
+        premium = required_assignment(chosen["premium"])
+        self.assertEqual(premium[0], "top")
+        self.assertEqual(premium[3]["effort"], "medium")
+
+    def test_without_a_measured_failure_share_the_flaky_rung_wins_budget(self):
+        chosen = assign.roles(self._ladders())
+        self.assertEqual(required_assignment(chosen["budget"])[0], "cheap-flaky")
+        premium = required_assignment(chosen["premium"])
+        self.assertEqual(premium[0], "top")
+        self.assertEqual(premium[3]["effort"], "medium")
+
+
 class ReliabilityTest(unittest.TestCase):
     def test_only_a_group_that_never_answered_is_excluded(self):
         # No written-down rate decides this: a group at 0% has infinite expected
