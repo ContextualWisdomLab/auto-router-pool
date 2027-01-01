@@ -699,6 +699,43 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         # low's target is top's bill 0.010, not low's own 0.002.
         self.assertEqual(targets, [0.010, 0.010])
 
+    def test_excluding_one_unpriced_effort_does_not_remove_other_efforts(self):
+        # When a model has multiple rungs with different efforts,
+        # excluding one unpriced effort should not remove other priced efforts.
+        candidates = [
+            ("model-a", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0, "effort": "low"}),
+            ("model-a", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0, "effort": "high"}),
+        ]
+        # Mark the low effort as unpriced
+        targets = assign.escalation_targets(
+            candidates,
+            ("intel",),
+            {"intel": 1.0},
+            mix=self.MIX,
+            unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
+        )
+        # The high effort of model-a should still be available as a target
+        # (the unavailable set only excludes the specific (name, effort) pair)
+        self.assertEqual(targets, [0.010, 0.010])  # Both escalate to top's bill
+
+    def test_excluding_unsupported_effort_does_not_remove_supported_efforts(self):
+        # When a model has multiple efforts, excluding one unsupported
+        # should not remove other supported efforts.
+        candidates = [
+            ("model-b", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0, "effort": "low"}),
+            ("model-b", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0, "effort": "high"}),
+        ]
+        # Mark the low effort as unsupported
+        targets = assign.escalation_targets(
+            candidates,
+            ("intel",),
+            {"intel": 1.0},
+            mix=self.MIX,
+            unavailable={(candidates[0][0], candidates[0][1].get("effort"))},
+        )
+        # The high effort of model-b should still be available as a target
+        self.assertEqual(targets, [0.010, 0.010])  # Both escalate to top's bill
+
 
 if __name__ == "__main__":
     unittest.main()

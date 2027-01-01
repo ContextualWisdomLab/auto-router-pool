@@ -515,6 +515,11 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     ``resolutions`` maps a construct to its measured step; a missing map or a
     missing coordinate falls back to zero, which makes "strictly above" read
     on the raw coordinates alone.
+
+    ``unavailable`` is a set of (name, effort) tuples identifying specific
+    rungs that cannot serve as escalation targets. Using (name, effort) pairs
+    instead of just names ensures that excluding one bad effort of a model does
+    not hide its other, well-priced and supported efforts.
     """
     resolutions = resolutions or {}
     costs = [run_cost(rung, mix) for _, rung in candidates]
@@ -525,8 +530,8 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
         for other_index, (other_name, other) in enumerate(candidates):
             if other_index == index:
                 continue
-            # Fix 7: exclude banned/unavailable/unsupported candidates
-            if other_name in unavailable:
+            # Fix 7: exclude banned/unavailable/unsupported candidates by (name, effort)
+            if (other_name, other.get("effort")) in unavailable:
                 continue
             vector = _rung_vector(other, dimensions)
             # Fix 2: exclude candidates where all dimensions equal the failed rung
@@ -1434,11 +1439,11 @@ def roles(ladders: dict, previous: dict | None = None,
                 tuple(floors),
                 dimensional_resolution(selectable_ladders or ladders, tuple(floors)),
                 mix=mix,
-                unavailable={name for name, rung in candidates
+                unavailable={(name, rung.get("effort")) for name, rung in candidates
                               if name in unavailable or name in excluded or name in unproven
                               or not rung.get("price_measured", True)
                               or ((levels := (effort_support or {}).get(name)) is not None
-                                  and rung["effort"] not in levels)},
+                                  and rung.get("effort") not in levels)},
             ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
