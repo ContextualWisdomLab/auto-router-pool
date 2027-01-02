@@ -814,6 +814,60 @@ class RolesTest(unittest.TestCase):
                 for gap in gaps)
         )
 
+    def test_selection_bar_relaxation_reprices_the_retry_column(self):
+        """The rebuilt program prices retries against the newly eligible bands.
+
+        Graphify 2027-01-01: selection-bar relaxation unbans a rung whose
+        only bar was the unmeasured quota and re-admits it at the ungoverned
+        multiplier, but ``rebuild`` copied the pre-relaxation
+        ``escalation_usd`` -- other candidates' failures kept being priced
+        against the bands that were barred when the column was computed.
+        """
+        captured: list = []
+        choose = assign.optimize.choose_pool
+
+        def capture(programs, *args, **kwargs):
+            captured.append(dict(programs))
+            return choose(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool",
+                               side_effect=capture):
+            assign.roles(
+                self.ladders,
+                quota={name: None for name in self.ladders},
+            )
+        # Every rung started quota-barred, so no cell could serve as a
+        # promotion band and the first program held the self-retry marker
+        # everywhere.
+        initial = captured[0]["budget"].escalation_usd
+        self.assertTrue(all(cell is None for cell in initial),
+                        initial)
+        # After the lift the rungs are admissible at the ungoverned
+        # multiplier: the recomputed column prices a failing rung's retry at
+        # the band it promotes to instead of keeping the stale markers.
+        final = captured[-1]["budget"].escalation_usd
+        # The whole column is pinned, not just "some cell is priced": each
+        # cell is the ungoverned (weight 1.0) run cost of the cheapest
+        # strictly-stronger rung -- budget/low promotes to budget/medium
+        # (0.0054), budget/max promotes past the budget ladder to astra/low
+        # (0.027), astra/low promotes to astra/medium (0.03) -- and only
+        # astra/max, the pool's top band with nothing strictly above it,
+        # keeps the None self-retry marker. A single non-None cell under an
+        # unbanned roster would also let a stale, partly-marked column pass.
+        expected = [
+            0.03, 0.036, 0.042, 0.048, None,           # astra: the top rung
+            0.027, 0.03, 0.03, 0.03, 0.036,            # sol
+            0.027, 0.03, 0.03, 0.03, 0.03,             # old
+            0.0054, 0.0084, 0.0144, 0.027,             # budget
+            0.03, 0.03, 0.036, 0.036,                  # opus
+        ]
+        self.assertEqual(len(final), len(expected), (final, expected))
+        for measured, wanted in zip(final, expected):
+            if wanted is None:
+                self.assertIsNone(measured)
+            else:
+                self.assertAlmostEqual(measured, wanted, places=9)
+
     def test_measured_zero_quota_stays_barred(self):
         """Infinite scarcity is a measured zero remainder, not missing
         evidence: the selection bar must not resurrect a depleted model."""
@@ -1628,6 +1682,85 @@ class RolesTest(unittest.TestCase):
         # still filled. Nothing here invents a substitute.
         self.assertTrue(all(chosen[role] for role in ("premium", "primary",
                                                       "runner_up", "budget")))
+
+
+class EscalationRoleProgramTest(unittest.TestCase):
+    """ADR 0048's operational receipt, end to end through ``assign.roles``.
+
+    One flaky cheap rung and one reliable rung at the same measured index,
+    below a top model two resolution steps up. The receipt's numbers are
+    pinned on the captured role program, the decision flip on the published
+    pool. Under the legacy ``run / success`` form the flaky rung reads 0.0040
+    and keeps the cheapest role, so this test fails without the escalation
+    column.
+    """
+
+    def setUp(self):
+        assign.set_token_mix({"in": 1000.0, "out": 1000.0})
+        self.addCleanup(assign.set_token_mix, {"in": 24.0, "out": 6.0})
+        assign.set_reasoning_multipliers(
+            {"low": 0.5, "high": 2.0, "xhigh": 3.0, "max": 3.0}
+        )
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+
+    @staticmethod
+    def _ladders():
+        def priced(pairs, cost):
+            return {effort: {"index": index, "in": cost[0], "out": cost[1]}
+                    for effort, index in pairs.items()}
+        return {
+            "cheap-flaky": priced({"medium": 40}, (0.001, 0.001)),
+            "cheap-solid": priced({"medium": 40}, (0.0035, 0.002)),
+            "top": priced({"medium": 60, "max": 80}, (0.005, 0.005)),
+        }
+
+    def test_the_receipt_table_and_the_decision_flip(self):
+        rates = {"cheap-flaky": {"rate": 0.50, "samples": 100}}
+        programs: dict = {}
+        choose = assign.optimize.choose_pool
+
+        def capture(candidates, *args, **kwargs):
+            programs.update(candidates)
+            return choose(candidates, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(self._ladders(), rates=rates)
+
+        goal = programs["budget"]
+        run = goal.run_usd()
+        self.assertAlmostEqual(run[0], 0.0020, places=6)
+        self.assertAlmostEqual(run[1], 0.0055, places=6)
+        self.assertAlmostEqual(run[2], 0.0100, places=6)
+        self.assertAlmostEqual(run[3], 0.0200, places=6)
+        self.assertEqual(goal.success, [0.5, 1.0, 1.0, 1.0])
+        # The promotion band is the top model's medium rung, then its max.
+        self.assertAlmostEqual(goal.escalation_usd[0], 0.0100, places=6)
+        self.assertAlmostEqual(goal.escalation_usd[1], 0.0100, places=6)
+        self.assertAlmostEqual(goal.escalation_usd[2], 0.0200, places=6)
+        # top/max has nothing above it: the None self-retry marker, billed
+        # by the objective at top/max's own governed run cost.
+        self.assertIsNone(goal.escalation_usd[3])
+        expected = goal.expected()
+        self.assertAlmostEqual(expected[0], 0.0070, places=6)
+        self.assertAlmostEqual(expected[1], 0.0055, places=6)
+        # The receipt's flip: the measured failure share priced at the
+        # promotion band (0.0070) overwhelms the cheap rung's price advantage.
+        # The legacy column read 0.0040 here and kept the flaky rung.
+        self.assertGreater(expected[0], expected[1])
+
+        # The reliable rung takes the cheapest role; the flaky rung leaves it.
+        self.assertEqual(required_assignment(chosen["budget"])[0], "cheap-solid")
+        # The top band is unchanged, as the receipt reports.
+        premium = required_assignment(chosen["premium"])
+        self.assertEqual(premium[0], "top")
+        self.assertEqual(premium[3]["effort"], "medium")
+
+    def test_without_a_measured_failure_share_the_flaky_rung_wins_budget(self):
+        chosen = assign.roles(self._ladders())
+        self.assertEqual(required_assignment(chosen["budget"])[0], "cheap-flaky")
+        premium = required_assignment(chosen["premium"])
+        self.assertEqual(premium[0], "top")
+        self.assertEqual(premium[3]["effort"], "medium")
 
 
 class ReliabilityTest(unittest.TestCase):

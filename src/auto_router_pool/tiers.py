@@ -482,6 +482,34 @@ def _josa(word: str, consonant: str, vowel: str) -> str:
 # name the tiers it publishes (``contract_errors``).
 TASK_TIERS = (T_SIMPLE, T_CHAT, T_CODE_LOW, T_CODE, T_OPS, FRONTIER_LOW, FRONTIER, T_VISION, T_IMAGE, T_VIDEO)
 
+# The escalation order a failed request walks. A tier is a task kind at an
+# effort band, so a failure promotes the request one band up this measured
+# order and never back onto the (model, effort) combination that failed it.
+# Media tiers are separate task kinds, not strengths, so they never appear in
+# an escalation path: an image that fails is not "harder text".
+ESCALATION_ORDER = (T_SIMPLE, T_CHAT, T_CODE_LOW, T_CODE, T_OPS, FRONTIER_LOW, FRONTIER)
+
+
+def escalation_path(published, failed: str) -> list[str]:
+    """The published tiers strictly above the failed one, in escalation order.
+
+    ``published`` is the router's published tier names. A tier that withheld
+    this tick is not a promotable band, so the path names only what is live.
+    The top of the order is the retry cap: once the request fails there, the
+    decision layer keeps it there instead of inventing a stronger band.
+
+    A failed tier outside the order (a media tier or an unknown name) gets an
+    empty path: media kinds are separate task kinds, not strengths, and an
+    unknown name escalates nowhere.
+    """
+    if failed not in ESCALATION_ORDER:
+        return []
+    cut = ESCALATION_ORDER.index(failed)
+    return [
+        tier for tier in ESCALATION_ORDER
+        if ESCALATION_ORDER.index(tier) > cut and tier in set(published)
+    ]
+
 _PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
     "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. "
@@ -494,9 +522,24 @@ _PROMPT_TAIL = (
     "길이, 항목 수, 이미지·문서의 존재, 도구 호출 수만으로 난도를 높이지 않습니다. tier 이름과 "
     "reasoning_effort를 기계적으로 일치시키지 않고 tier_model_configs의 모델별 설정을 사용합니다."
 )
+_PROMPT_ESCALATION = (
+    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
+    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 못했고 "
+    "사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 조합을 다시 고르지 "
+    "않고 한 단계 위 tier로 보냅니다. 승급은 실패 한 번당 한 tier이며, 최상위 tier에서 실패하면 "
+    "더 이상 승급하지 않고 그 tier를 유지합니다(최상위 tier가 재시도 상한입니다). 같은 tier에서의 "
+    "단순 재요청은 실패 판정이 아니며, 형식·분량 같은 스타일 불만만으로는 승급하지 않습니다."
+)
+_PROMPT_HOLD = (
+    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
+    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 "
+    "못했고 사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 "
+    "조합을 다시 고르지 않습니다. 더 높은 tier가 발행되지 않았으므로 현재 tier를 "
+    "유지합니다(현재 tier가 재시도 상한입니다)."
+)
 
 
-def classifier_prompt(published, fallback: str | None = None) -> str:
+def classifier_prompt(published, fallback: str | None = None, failed: str | None = None) -> str:
     """Classifier instructions that name only the tiers in ``published``.
 
     The decision order is the one the taxonomy was written for: vision first,
@@ -505,7 +548,45 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     to the nearest published one: complex code falls back to the code tier, and
     the hardest text falls back to the strongest text tier still published. The
     catch-all is named only when it is a published tier.
+
+    If ``failed`` is given, the escalation clause is only included when there
+    is a higher published tier to promote to (i.e. ``escalation_path`` returns
+    non-empty).  When ``failed`` is omitted (the static per-router contract)
+    the same rule applies to the whole ladder: the promotion clause is kept
+    only when at least one published tier has a published tier above it,
+    otherwise the hold wording is used -- a "go up one tier" sentence would
+    promise an escalation the published ladder does not carry.  When
+    ``failed`` is FRONTIER (the top text tier) and there is nothing above it,
+    a ``hold`` instruction is added instead of the promotion clause.
     """
+    # ``published`` may be a one-shot generator: materialize it once so both
+    # the escalation check below and the prompt construction iterate it fully.
+    published = tuple(published)
+    if failed is not None:
+        if not escalation_path(published, failed):
+            if failed == FRONTIER and FRONTIER in published:
+                escalation_clause = (
+                    " 같은 스레드에서 같은 과업을 이미 시도한 적이 있으면(산출물과 제약이 이전 요청과 같으면) "
+                    "첫 지시의 hit 여부를 판정합니다. 이전 시도가 오류로 끝났거나 완료 조건을 충족하지 "
+                    "못했고 사용자가 같은 과업을 다시 요청했으면 실패로 판정하고, 실패한 모델·노력 "
+                    "조합을 다시 고르지 않습니다. " + FRONTIER + " 는 최상위 tier이므로 거기서 실패하면 "
+                    "더 이상 승급하지 않고 그 tier를 유지합니다(최상위 tier가 재시도 상한입니다)."
+                )
+            else:
+                escalation_clause = _PROMPT_HOLD
+        else:
+            escalation_clause = _PROMPT_ESCALATION
+    else:
+        # The static contract cannot know which (model, effort) failed --
+        # that is per-request state the decision layer carries. The
+        # promotion clause is only truthful when the published ladder has a
+        # rung above some published tier; with no upper published tier the
+        # hold wording is the contract's truth and a "go up one tier"
+        # sentence would promise an escalation that does not exist.
+        if any(escalation_path(published, tier) for tier in published):
+            escalation_clause = _PROMPT_ESCALATION
+        else:
+            escalation_clause = _PROMPT_HOLD
     present = set(published)
     steps = []
     if T_VISION in present:
@@ -565,7 +646,7 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
             )
         else:
             catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
-    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
+    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL + escalation_clause).strip()
 
 
 # The prompt for the full taxonomy. A router's own prompt is derived from the
@@ -2431,6 +2512,16 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
     definitions, examples, prompt and fallback are derived from the *published*
     tiers and written in the same patch. The fallback is the catch-all slot
     (:func:`fallback_slot`): a text-contract tier, or none.
+
+    The ``failed`` parameter of :func:`classifier_prompt` is intentionally
+    not passed here: ``failed`` is per-request state (which tier a request
+    already failed on), while this contract is built once per router. This
+    change implements no runtime enforcement of the failed-combination
+    exclusion: the failure signal enters the pool through the LP's escalation
+    pricing (:func:`assign.escalation_targets`), and the prompt's escalation
+    clause is an instruction to the decision layer, not an enforced
+    mechanism. The ``failed``-aware prompt branches remain for callers that
+    build per-request prompts with a known failed tier.
     """
     published = [tier for tier in tier_map if tier in definitions]
     fallback_tier = fallback_slot(

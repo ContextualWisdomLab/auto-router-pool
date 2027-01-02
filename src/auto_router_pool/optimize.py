@@ -4,11 +4,18 @@ There is exactly one quantity the pool minimises, and it has one unit:
 
     minimise   sum over roles of calls[role] * expected USD per answered request
 
-    expected USD[r, c] = (input USD[r, c] + reasoning USD[r, c] + visible output USD[r, c])
-                         / success_rate[c]
+    run[r, c] = input USD[r, c] + reasoning USD[r, c] + visible output USD[r, c]
+    expected USD[r, c] = run[r, c]
+                         + (1 - success_rate[c]) * escalation_target[r, c]
+
+    escalation_target[r, c] is the bill of the band a failed request on
+    (r, c) is promoted to, or the rung's own bill when nothing measures
+    above it. Without an escalation column the legacy form applies:
+    expected USD[r, c] = run[r, c] / success_rate[c].
 
 A dollar is a dollar: the three bills are summed because they are the same unit,
-and dividing by the measured success rate is how a retried request is charged.
+and the retry bill is charged at the band the decision layer actually
+promotes a failed request to, weighted by the measured failure share.
 Nothing else enters the objective, so there is no stage order, no weight vector
 and no tie-break sequence in which a quality point is traded for a price by
 being asked a second time.
@@ -53,6 +60,7 @@ average.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -75,6 +83,15 @@ class Goal:
     in_usd: list = field(default_factory=list)
     reason_usd: list = field(default_factory=list)
     out_usd: list = field(default_factory=list)
+    # Expected USD of the escalation target for each candidate: the promoted
+    # band the router sends a failed request to. A failed request is not
+    # retried on the same rung -- the decision layer promotes one measured
+    # band above it, so the retry is billed at the target's governed
+    # price, not this rung's. A None cell marks the exception: a rung with
+    # no stronger sibling is retried on itself, so its retry is billed at
+    # this rung's own quota-governed run cost. An empty column keeps the
+    # legacy semantics (the retry is charged on this rung itself).
+    escalation_usd: list = field(default_factory=list)
     success: list = field(default_factory=list)
     dims: dict = field(default_factory=dict)
     floors: dict = field(default_factory=dict)
@@ -134,7 +151,28 @@ class Goal:
             if len(values) < size:
                 values.extend([0.0] * (size - len(values)))
             setattr(self, name, values[:size])
-        success = [float(value) if value else 1.0 for value in self.success]
+        if not self.escalation_usd:
+            # An absent column is the caller's explicit choice of legacy
+            # semantics; padding it to zeros would read as "a failed request
+            # escalates for free".
+            self.escalation_usd = []
+        else:
+            values = [
+                None if value is None else float(value)
+                for value in self.escalation_usd
+            ]
+            if len(values) < size:
+                # A rung with no strictly stronger sibling is retried on
+                # itself: the None marker tells the objective to bill that
+                # retry at this rung's own quota-governed run cost. A
+                # measured 0.0 target (free promoted band) stays 0.0 and
+                # is never conflated with the marker.
+                values = values + [None] * (size - len(values))
+            self.escalation_usd = values[:size]
+        # A measured 0.0 success rate is evidence of failure, not absence
+        # of measurement: only a missing entry defaults to 1.0, so a
+        # rung the log showed never succeeding keeps its retry cost.
+        success = [1.0 if value is None else float(value) for value in self.success]
         if len(success) < size:
             success.extend([1.0] * (size - len(success)))
         self.success = success[:size]
@@ -233,19 +271,69 @@ class Goal:
         Money stays the unit; a draining quota multiplies its model's bill
         by the pace scarcity, so conservation is bought inside the same
         program instead of by removing the model from a candidate list.
+
+        The run bill is charged at this candidate's governed cost. The
+        retry bill (when an escalation column exists) already carries the
+        *target* band's governed cost through ``escalation_targets`` and
+        is not multiplied by this candidate's quota again: the retry is
+        paid to the target model, not re-served on the failed rung. A
+        ``None`` cell is the exception: it marks a rung with no stronger
+        sibling, whose retry is re-served on this rung itself, so the
+        retry bill is this rung's own governed run cost -- the same quota
+        scarcity governs a re-run of the failed rung.
         """
+        run = self.run_usd()
+        if not self.escalation_usd:
+            # Legacy form without an escalation column: the retry is priced
+            # as a re-run on this rung itself, so quota applies to the full
+            # expected cost. A measured zero success rate means the rung never
+            # answers a request, so its expected cost per answered request is
+            # infinite -- ineligible, never free, never a crash.
+            return [
+                run[index] / self.success[index] * multiplier
+                if multiplier is not None and multiplier != float("inf")
+                and self.success[index] > 0.0
+                else math.inf
+                if multiplier is not None and multiplier != float("inf")
+                else 0.0
+                for index, multiplier in enumerate(self.quota)
+            ]
         return [
-            # None/infinite scarcity is the bound x = 0; its coefficient is
-            # irrelevant and must stay finite for the solver.
-            price * multiplier
+            run[index] * multiplier
+            + (1.0 - self.success[index]) * (
+                run[index] * multiplier
+                if self.escalation_usd[index] is None
+                else self.escalation_usd[index]
+            )
             if multiplier is not None and multiplier != float("inf") else 0.0
-            for price, multiplier in zip(self.expected(), self.quota)
+            for index, multiplier in enumerate(self.quota)
         ]
 
     def expected(self) -> list[float]:
-        """USD per answered request: run bill divided by measured success rate."""
+        """USD per answered request: run bill plus the measured retry bill.
+
+        Without an escalation column the retry is charged on this rung
+        itself (the legacy ``run / success`` form). With one, a failed
+        request is promoted to the band the decision layer actually sends
+        it to, so the expected cost of the rung is its own bill plus the
+        failure share times the escalation target's bill. A ``None`` cell
+        marks a rung retried on itself: its retry bill is its own run
+        cost.
+        """
+        run = self.run_usd()
+        if not self.escalation_usd:
+            return [
+                run[index] / self.success[index]
+                if self.success[index] > 0.0
+                else math.inf
+                for index in range(len(self.names))
+            ]
         return [
-            self.run_usd()[index] / self.success[index]
+            run[index]
+            + (1.0 - self.success[index]) * (
+                run[index] if self.escalation_usd[index] is None
+                else self.escalation_usd[index]
+            )
             for index in range(len(self.names))
         ]
 
@@ -333,9 +421,19 @@ def choose(
     import numpy as np
 
     rows, lows, highs, upper = _constraints(goal, floors)
+    primary = np.asarray(goal.objective(), dtype=float)
+    # A measured zero success rate prices the rung's expected cost per answered
+    # request at infinity: the rung never answers and cannot be selected. Bound
+    # it to zero and keep a finite coefficient so the solver reads a defined,
+    # finite program instead of raising on an infinite objective cell. NaN is a
+    # genuine data error and still fails below.
+    upper = list(upper)
+    infinite = np.isinf(primary)
+    if infinite.any():
+        upper = [0.0 if flag else value for flag, value in zip(infinite, upper)]
+        primary = np.where(infinite, 0.0, primary)
     if not any(upper):
         return None
-    primary = np.asarray(goal.objective(), dtype=float)
     requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
     if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
         raise ValueError("objectives must be finite vectors matching the candidates")
@@ -544,6 +642,20 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     ], dtype=float)
     upper = [0.0 if goals[role].banned[index] else 1.0 for role, index in pairs]
     integrality = np.ones(len(pairs), dtype=int)
+    # A measured zero success rate prices the rung's expected cost per answered
+    # request at infinity: the rung never answers and cannot be selected. Bound
+    # it to zero and keep a finite coefficient so the solver reads a defined,
+    # finite program instead of raising on an infinite objective cell -- the
+    # same guard ``choose`` applies to a single role's program. A role whose
+    # every rung never answers is then simply infeasible (its one-candidate row
+    # cannot be met) and reports ``None``. NaN is a genuine data error and
+    # still fails below.
+    infinite = np.isinf(cost)
+    if infinite.any():
+        upper = [0.0 if flag else value for flag, value in zip(infinite, upper)]
+        cost = np.where(infinite, 0.0, cost)
+    if np.isnan(cost).any():
+        raise ValueError("cost must be finite: a NaN coefficient is a data error")
 
     rows, lows, highs, constrain = _pool_rows(goals, pairs)
 

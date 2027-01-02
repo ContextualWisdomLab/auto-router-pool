@@ -499,6 +499,115 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
+def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None,
+                       unavailable=(), weights=None) -> list[float]:
+    """Measured bill of the band a failed request on each candidate escalates to.
+
+    The decision layer promotes a failed (model, effort) combination one
+    measured band above it and never re-serves it on the same rung, so a
+    candidate's expected cost must include the retry's bill at its *target*,
+    not at itself. The target is the cheapest candidate rung that measures
+    strictly above the failed one: every construct coordinate at least as
+    strong, and at least one coordinate stronger by that coordinate's own
+    measured resolution. When no candidate measures above the rung -- it
+    already holds the pool's top band -- the retry stays on the rung and
+    the returned cell is ``None``: the objective reads that marker as
+    "bill the retry at this rung's own quota-governed run cost", so the
+    self-retry is never cheaper than its governed price and no eligibility
+    marker can leak into the column as ``inf``.
+
+    ``resolutions`` maps a construct to its measured step; a missing map or a
+    missing coordinate falls back to zero, which makes "strictly above" read
+    on the raw coordinates alone.
+
+    A rung counts as strictly above only when every coordinate is at least
+    as strong as the failed rung's, at least one coordinate clears the
+    measured resolution step, *and* at least one coordinate is strictly
+    greater than the rung's own value.  This keeps resolution=0 from
+    treating equal coordinates as a promotion.
+
+    ``unavailable`` is a set of (name, effort) tuples identifying specific
+    rungs that cannot serve as escalation targets. Using (name, effort) pairs
+    instead of just names ensures that excluding one bad effort of a model does
+    not hide its other, well-priced and supported efforts.
+
+    ``weights`` optionally maps a model group to its quota multiplier; the
+    target rung's bill (and the top-band own-bill fallback) is priced through
+    it, so a scarce target band is charged at its governed price.
+    """
+    resolutions = resolutions or {}
+    weights = weights or {}
+    costs = []
+    for name, rung in candidates:
+        weight = weights.get(name, 1.0)
+        # A None weight (quota exhausted, bound x = 0) bars this rung from
+        # being an escalation target: price it at infinity so it is never
+        # chosen as a promotion band. An infinite weight has the same effect.
+        if weight is None or weight == float("inf"):
+            costs.append(float("inf"))
+        else:
+            costs.append(run_cost(rung, mix) * float(weight))
+    targets: list[float] = []
+    for index, (name, rung) in enumerate(candidates):
+        own = _rung_vector(rung, dimensions)
+        best = None
+        for other_index, (other_name, other) in enumerate(candidates):
+            if other_index == index:
+                continue
+            # Fix 7: exclude banned/unavailable/unsupported candidates by (name, effort)
+            if (other_name, other.get("effort")) in unavailable:
+                continue
+            vector = _rung_vector(other, dimensions)
+            # Fix 2: exclude candidates where all dimensions equal the failed rung
+            if all(vector[d] == own[d] for d in dimensions):
+                continue
+            # Fix 1: only consider rungs that are priced AND available;
+            # an unpriced or quota-barred rung (None/infinite cost) is not
+            # a promotion band.
+            if costs[other_index] is None or costs[other_index] == float("inf"):
+                continue
+            if any(vector[d] < own[d] for d in dimensions):
+                continue
+            # A promotion must rise on ONE coordinate by at least that
+            # coordinate's own measured resolution step. The strict rise and
+            # the measured step must come from the same coordinate: a
+            # zero-resolution coordinate (no adjacent rung measured) clears
+            # ``own[d] + 0.0`` with an equal score and must never satisfy
+            # the predicate alone. a(40,40), b(40,41) with resolution x=0,
+            # y=5 must promote to c(60,60), not to b.
+            if not any(
+                vector[d] > own[d]
+                and vector[d] >= own[d] + float(resolutions.get(d, 0.0))
+                for d in dimensions
+            ):
+                continue
+            if best is None or costs[other_index] < best:
+                best = costs[other_index]
+        # Nothing measures above a rung whose ``best`` stayed None, so the
+        # retry is served by the rung itself: the cell is the ``None``
+        # self-retry marker, which the objective bills at the rung's own
+        # quota-governed run cost. A marker, never a price: the quota-barred
+        # eligibility marker can no longer leak into the column as ``inf``
+        # and make the objective read ``(1 - success) * inf`` (``nan`` when
+        # the rung never failed), and a self-retry is priced from the
+        # multiplier the program actually carries -- including after a
+        # selection-bar relaxation re-admits the rung at the ungoverned
+        # multiplier.
+        targets.append(best)
+    return targets
+
+
+def _rung_vector(rung: dict, dimensions: tuple) -> dict:
+    """The rung's finite coordinates on the given constructs, missing as 0.0.
+
+    Uses `_scores(rung)` so that rungs with only an aggregate ``index``
+    (and no per-construct ``dims``) are included via the ``intel``
+    coordinate.
+    """
+    scores = _scores(rung)
+    return {d: float(scores.get(d) or 0.0) for d in dimensions}
+
+
 def _mixture_over(rungs: list[dict], floor: float, mix=None) -> list[tuple] | None:
     """Cheapest effort mixture whose expected index reaches ``floor``.
 
@@ -924,7 +1033,8 @@ def roles(ladders: dict, previous: dict | None = None,
 
     ::
 
-        minimise   sum over roles of calls[role] * expected USD[rung] / success
+        minimise   sum over roles of calls[role] * expected USD per answered request
+                   (run cost + (1 - measured success) x escalation target)
         s.t.       one rung per role
                    every role's quality vector           one row per construct
                    every role's proven capacity          TPM, RPM
@@ -1002,7 +1112,7 @@ def roles(ladders: dict, previous: dict | None = None,
             name: [
                 rung for rung in choices
                 if all(
-                    dim in rung.get("dims", {}) and isfinite(rung["dims"][dim])
+                    dim in _scores(rung) and isfinite(_scores(rung)[dim])
                     for dim in contract_dimensions
                 )
             ]
@@ -1358,6 +1468,27 @@ def roles(ladders: dict, previous: dict | None = None,
                 for dimension in floors
             },
             "floors": floors,
+            # A failed request is promoted one measured band above the rung
+            # that failed it, so the retry's bill is charged at the target's
+            # price, not this rung's. Without the column the program would
+            # price the retry as a re-run on the failed rung itself, which
+            # underprices an unreliable cheap model sitting below a dear
+            # escalation band.
+            "escalation_usd": escalation_targets(
+                candidates,
+                tuple(floors),
+                dimensional_resolution(selectable_ladders or ladders, tuple(floors)),
+                mix=mix,
+                unavailable={(name, rung.get("effort")) for name, rung in candidates
+                              if name in unavailable or name in excluded or name in unproven
+                              or not rung.get("price_measured", True)
+                              or ((levels := (effort_support or {}).get(name)) is not None
+                                  and rung.get("effort") not in levels)},
+                # The retry's bill is paid to the target band's model, so a
+                # quota-governed target is priced at its governed cost.
+                weights={name: quota_multiplier(name, quota)
+                         for name, _ in candidates},
+            ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
                 for base, (_, rung) in zip(base_banned, candidates)
@@ -1586,7 +1717,39 @@ def roles(ladders: dict, previous: dict | None = None,
             if (programs[role].banned == safe_banned
                     and relaxed_quota == list(goal_specs[role].get("quota") or [])):
                 continue
-            rebuild(role, banned=safe_banned, quota=relaxed_quota)
+            # The lift changes which rungs the program may select and at
+            # which multiplier their bills are governed, so the retry column
+            # is re-priced against the relaxed program: a rung whose only
+            # bar was the unmeasured quota is now a promotion band, and the
+            # copied pre-relaxation column would keep pricing other
+            # candidates' failures against the bands that were barred when
+            # it was computed. Only the permanent bars (zero-success,
+            # unavailable, unpriced) stay excluded as promotion bands --
+            # exactly the rungs ``safe_banned`` keeps barred. The construct
+            # coordinates stay the roster's measured ``dimensions``: the
+            # spec's ``floors`` may already have been emptied by the
+            # quality-floor relaxation above, and the column compares rung
+            # vectors, not floor values.
+            relaxed_weights = {}
+            for (name, _), value in zip(goals[role][0],
+                                        goal_specs[role].get("quota") or []):
+                relaxed_weights[name] = 1.0 if value is None else value
+            rebuild(
+                role, banned=safe_banned, quota=relaxed_quota,
+                escalation_usd=escalation_targets(
+                    goals[role][0], dimensions,
+                    resolutions=dimensional_resolution(
+                        selectable_ladders or ladders, dimensions),
+                    mix=mix,
+                    unavailable={
+                        (name, rung.get("effort"))
+                        for name, rung in goals[role][0]
+                        if name in unavailable or name in excluded
+                        or not rung.get("price_measured", True)
+                    },
+                    weights=relaxed_weights,
+                ),
+            )
             retry_with("selection_bar:%s" % role)
             if picked is not None:
                 break

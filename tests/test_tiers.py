@@ -1776,6 +1776,132 @@ class CatchAllSentenceTest(unittest.TestCase):
         self.assertNotIn("chat로 분류합니다", prompt)
 
 
+class EscalationPathTest(unittest.TestCase):
+    """A failed request promotes one published band up, never sideways or down."""
+
+    def test_the_path_names_only_published_tiers_above_the_failure(self):
+        path = tiers.escalation_path(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE, tiers.T_OPS},
+            tiers.T_CHAT,
+        )
+        self.assertEqual(path, [tiers.T_CODE, tiers.T_OPS])
+
+    def test_a_withheld_tier_is_not_a_promotable_band(self):
+        # T_OPS withheld this tick: the escalation skips it instead of
+        # publishing a route nothing serves.
+        path = tiers.escalation_path(
+            {tiers.T_CODE, tiers.FRONTIER}, tiers.T_CODE
+        )
+        self.assertEqual(path, [tiers.FRONTIER])
+
+    def test_the_top_band_is_the_retry_cap(self):
+        self.assertEqual(tiers.escalation_path({tiers.FRONTIER}, tiers.FRONTIER), [])
+
+    def test_media_tiers_never_appear_in_an_escalation_path(self):
+        path = tiers.escalation_path(
+            {tiers.T_SIMPLE, tiers.T_IMAGE, tiers.T_VIDEO, tiers.FRONTIER},
+            tiers.T_SIMPLE,
+        )
+        self.assertEqual(path, [tiers.FRONTIER])
+
+    def test_a_media_failure_does_not_escalate_into_text_tiers(self):
+        # Media kinds have no strength order: an image that failed is not
+        # "harder text", so its path is empty and the request is retried
+        # inside its own kind (or nowhere).
+        self.assertEqual(
+            tiers.escalation_path(
+                {tiers.T_SIMPLE, tiers.T_CHAT, tiers.FRONTIER, tiers.T_IMAGE},
+                tiers.T_IMAGE,
+            ),
+            [],
+        )
+
+    def test_an_unknown_failed_tier_escalates_nowhere(self):
+        # A tier name the order does not know (typo, retired label) must fail
+        # closed: no path, never "every text tier".
+        self.assertEqual(
+            tiers.escalation_path(
+                {tiers.T_SIMPLE, tiers.T_CHAT, tiers.FRONTIER}, "없는 tier"
+            ),
+            [],
+        )
+
+
+class EscalationPromptTest(unittest.TestCase):
+    """The decision layer's instructions carry the hit, failure and promotion rules."""
+
+    PROMPT = tiers.classifier_prompt({tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE}, tiers.T_CHAT)
+
+    def test_the_prompt_states_the_hit_criterion(self):
+        self.assertIn("hit", self.PROMPT)
+
+    def test_the_prompt_states_the_failure_criterion_and_the_promotion_rule(self):
+        self.assertIn("실패로 판정", self.PROMPT)
+        self.assertIn("실패한 모델·노력 조합을 다시 고르지", self.PROMPT)
+        self.assertIn("한 단계 위 tier", self.PROMPT)
+
+    def test_the_prompt_states_the_retry_cap(self):
+        self.assertIn("최상위 tier가 재시도 상한입니다", self.PROMPT)
+
+    def test_hold_instruction_when_failed_is_frontier(self):
+        # When failed tier is FRONTIER (top text tier), the prompt should
+        # include a "hold at top tier" instruction instead of promotion.
+        prompt = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE, tiers.FRONTIER},
+            tiers.T_CHAT,
+            failed=tiers.FRONTIER
+        )
+        # Should contain the hold instruction naming the top published tier
+        self.assertIn(tiers.FRONTIER, prompt)
+        self.assertIn("는 최상위 tier이므로 거기서 실패하면", prompt)
+        self.assertIn("더 이상 승급하지 않고 그 tier를 유지합니다", prompt)
+        # Should NOT contain the promotion clause
+        self.assertNotIn("한 단계 위 tier", prompt)
+
+    def test_hold_instruction_when_failed_is_not_frontier_and_no_path(self):
+        # When failed tier is not FRONTIER and no escalation path exists,
+        # the prompt should include a "hold current tier" instruction.
+        # This tests the fix for issue where failed != FRONTIER got no
+        # retry-cap instruction at all.
+        prompt = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT},  # No tiers above T_CHAT
+            tiers.T_CHAT,
+            failed=tiers.T_CHAT
+        )
+        # Should contain the hold instruction for current tier
+        self.assertIn("현재 tier를 유지합니다", prompt)
+        self.assertIn("재시도 상한입니다", prompt)
+        # Should NOT contain the promotion clause
+        self.assertNotIn("한 단계 위 tier", prompt)
+
+    def test_no_hold_at_unpublished_tier(self):
+        # When failed tier is FRONTIER but FRONTIER is not published,
+        # the prompt should NOT tell the classifier to hold at FRONTIER.
+        # This tests the fix for issue where prompt told classifier to
+        # hold an unpublished tier.
+        prompt = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE},  # FRONTIER not published
+            tiers.T_CHAT,
+            failed=tiers.FRONTIER  # But failed tier is FRONTIER
+        )
+        # Should contain the generic hold instruction, not FRONTIER-specific
+        self.assertIn("현재 tier를 유지합니다", prompt)
+        # Should NOT contain the FRONTIER-specific instruction
+        self.assertNotIn("최상위 tier인 " + tiers.FRONTIER, prompt)
+
+    def test_static_contract_holds_when_no_upper_tier_is_published(self):
+        # The static contract (failed omitted) cannot know which (model,
+        # effort) failed, so its promotion sentence is only truthful when
+        # the published ladder has a rung above some published tier; with a
+        # single text tier there is nothing to promote to and the hold
+        # wording is the contract's truth.
+        single = tiers.classifier_prompt({tiers.T_SIMPLE})
+        self.assertNotIn("한 단계 위 tier", single)
+        self.assertIn("더 높은 tier가 발행되지 않았으므로", single)
+        self.assertIn("현재 tier를 유지합니다", single)
+        ladder = tiers.classifier_prompt(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE})
+        self.assertIn("한 단계 위 tier", ladder)
 
 
 if __name__ == "__main__":
