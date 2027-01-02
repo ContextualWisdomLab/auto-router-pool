@@ -1029,5 +1029,119 @@ class SelfRetryPricingPropertyTest(unittest.TestCase):
             objective_for(None), run * multiplier / success + 1e-9)
 
 
+class ZeroSuccessPoolSelectionTest(unittest.TestCase):
+    """A never-successful legacy rung prices out of the pool, never crashes it.
+
+    ``choose_pool`` builds the pool objective from ``Goal.objective()``, whose
+    legacy form (no escalation column) divides the run bill by the measured
+    success rate. A role whose every rung measured success 0.0 used to hand
+    the solver an infinite coefficient and raise ValueError instead of
+    reporting an answer. The same guard ``choose`` applies to one role's
+    program bounds an infinite cell to zero here too: the rung never answers,
+    so it cannot be selected, and a role with no answerable rung is
+    infeasible (None), never a crash.
+    """
+
+    def test_pool_returns_none_when_every_rung_never_answers(self):
+        target = goal(
+            names=["never1", "never2"],
+            in_usd=[1.0, 2.0], out_usd=[1.0, 2.0],
+            success=[0.0, 0.0], dims={"intel": [50.0, 60.0]},
+        )
+        # Every rung's expected cost is infinite: the one-candidate row
+        # cannot be met, so the pool reports infeasible instead of raising.
+        self.assertIsNone(optimize.choose_pool({"primary": target}, {"primary": 1.0}))
+
+    def test_pool_skips_a_never_answering_rung_and_picks_the_answerable_one(self):
+        target = goal(
+            names=["never", "solid"],
+            in_usd=[0.0, 4.0], out_usd=[0.0, 4.0],
+            success=[0.0, 1.0], dims={"intel": [50.0, 50.0]},
+        )
+        # The zero-success rung is cheaper per attempt but never answers; the
+        # pool must give the role the answerable rung instead of raising.
+        self.assertEqual(
+            optimize.choose_pool({"primary": target}, {"primary": 1.0}),
+            {"primary": "solid"},
+        )
+
+    def test_pool_is_none_when_one_role_never_answers(self):
+        dead = goal(
+            names=["never"], in_usd=[1.0], out_usd=[1.0],
+            success=[0.0], dims={"intel": [50.0]},
+        )
+        alive = goal(
+            names=["ok"], in_usd=[1.0], out_usd=[1.0],
+            success=[1.0], dims={"intel": [50.0]},
+        )
+        self.assertIsNone(optimize.choose_pool(
+            {"primary": dead, "budget": alive},
+            {"primary": 1.0, "budget": 1.0},
+        ))
+
+    def test_a_nan_coefficient_is_a_data_error_not_a_silent_zero(self):
+        target = goal(
+            names=["nan"],
+            in_usd=[1.0], out_usd=[1.0],
+            success=[float("nan")], dims={"intel": [50.0]},
+            escalation_usd=[2.0],
+        )
+        # On the legacy path a nan success reads as a never-answering rung
+        # (priced out). With an escalation column the nan propagates into the
+        # objective, and a NaN coefficient is a genuine data error: it must
+        # surface, never be read as a free (zero-cost) rung by the
+        # neutralisation.
+        self.assertTrue(math.isnan(target.objective()[0]))
+        with self.assertRaises(ValueError):
+            optimize.choose_pool({"primary": target}, {"primary": 1.0})
+
+
+@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis is not installed")
+class ZeroSuccessPricingPropertyTest(unittest.TestCase):
+    """A zero measured success rate prices out; it never crashes or goes free."""
+
+    @settings(deadline=None, max_examples=100)
+    @given(
+        runs=st.lists(
+            st.floats(min_value=0.0, max_value=100.0, allow_nan=False,
+                      allow_infinity=False),
+            min_size=1, max_size=3),
+        successes=st.lists(
+            st.floats(min_value=0.0, max_value=1.0, allow_nan=False,
+                      allow_infinity=False),
+            min_size=1, max_size=3),
+        volume=st.floats(min_value=0.0, max_value=10.0, allow_nan=False,
+                         allow_infinity=False),
+    )
+    def test_zero_success_pricing_and_selection(self, runs, successes, volume):
+        size = min(len(runs), len(successes))
+        runs, successes = runs[:size], successes[:size]
+        target = optimize.Goal(
+            names=[f"rung{index}" for index in range(size)],
+            in_usd=runs, out_usd=[0.0] * size, success=successes,
+            dims={"intel": [50.0] * size},
+        )
+        expected = target.expected()
+        for index, rate in enumerate(successes):
+            if rate == 0.0:
+                # Never answers: infinite cost per answered request -- a
+                # defined pricing, never a ZeroDivisionError, never free.
+                self.assertEqual(expected[index], math.inf)
+            else:
+                self.assertEqual(expected[index], runs[index] / rate)
+        # Neither the single-role program nor the pool program may raise on
+        # an infinite cell, and no solve may hand the role a rung that
+        # never answers.
+        selected = optimize.choose(target)
+        if selected is not None:
+            self.assertNotEqual(successes[selected], 0.0)
+        choice = optimize.choose_pool(
+            {"primary": target}, {"primary": volume}, detail=True)
+        if choice is not None:
+            index = choice["primary"]
+            self.assertNotEqual(successes[index], 0.0)
+            self.assertTrue(math.isfinite(target.objective()[index]))
+
+
 if __name__ == "__main__":
     unittest.main()

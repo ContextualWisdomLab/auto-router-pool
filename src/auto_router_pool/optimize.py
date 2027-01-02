@@ -642,6 +642,20 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     ], dtype=float)
     upper = [0.0 if goals[role].banned[index] else 1.0 for role, index in pairs]
     integrality = np.ones(len(pairs), dtype=int)
+    # A measured zero success rate prices the rung's expected cost per answered
+    # request at infinity: the rung never answers and cannot be selected. Bound
+    # it to zero and keep a finite coefficient so the solver reads a defined,
+    # finite program instead of raising on an infinite objective cell -- the
+    # same guard ``choose`` applies to a single role's program. A role whose
+    # every rung never answers is then simply infeasible (its one-candidate row
+    # cannot be met) and reports ``None``. NaN is a genuine data error and
+    # still fails below.
+    infinite = np.isinf(cost)
+    if infinite.any():
+        upper = [0.0 if flag else value for flag, value in zip(infinite, upper)]
+        cost = np.where(infinite, 0.0, cost)
+    if np.isnan(cost).any():
+        raise ValueError("cost must be finite: a NaN coefficient is a data error")
 
     rows, lows, highs, constrain = _pool_rows(goals, pairs)
 
