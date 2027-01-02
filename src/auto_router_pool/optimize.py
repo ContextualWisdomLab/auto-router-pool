@@ -60,6 +60,7 @@ average.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -285,10 +286,16 @@ class Goal:
         if not self.escalation_usd:
             # Legacy form without an escalation column: the retry is priced
             # as a re-run on this rung itself, so quota applies to the full
-            # expected cost.
+            # expected cost. A measured zero success rate means the rung never
+            # answers a request, so its expected cost per answered request is
+            # infinite -- ineligible, never free, never a crash.
             return [
                 run[index] / self.success[index] * multiplier
-                if multiplier is not None and multiplier != float("inf") else 0.0
+                if multiplier is not None and multiplier != float("inf")
+                and self.success[index] > 0.0
+                else math.inf
+                if multiplier is not None and multiplier != float("inf")
+                else 0.0
                 for index, multiplier in enumerate(self.quota)
             ]
         return [
@@ -315,8 +322,12 @@ class Goal:
         """
         run = self.run_usd()
         if not self.escalation_usd:
-            return [run[index] / self.success[index]
-                    for index in range(len(self.names))]
+            return [
+                run[index] / self.success[index]
+                if self.success[index] > 0.0
+                else math.inf
+                for index in range(len(self.names))
+            ]
         return [
             run[index]
             + (1.0 - self.success[index]) * (
@@ -410,9 +421,19 @@ def choose(
     import numpy as np
 
     rows, lows, highs, upper = _constraints(goal, floors)
+    primary = np.asarray(goal.objective(), dtype=float)
+    # A measured zero success rate prices the rung's expected cost per answered
+    # request at infinity: the rung never answers and cannot be selected. Bound
+    # it to zero and keep a finite coefficient so the solver reads a defined,
+    # finite program instead of raising on an infinite objective cell. NaN is a
+    # genuine data error and still fails below.
+    upper = list(upper)
+    infinite = np.isinf(primary)
+    if infinite.any():
+        upper = [0.0 if flag else value for flag, value in zip(infinite, upper)]
+        primary = np.where(infinite, 0.0, primary)
     if not any(upper):
         return None
-    primary = np.asarray(goal.objective(), dtype=float)
     requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
     if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
         raise ValueError("objectives must be finite vectors matching the candidates")

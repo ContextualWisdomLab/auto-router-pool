@@ -944,6 +944,42 @@ class RunUsdNoneGuardTest(unittest.TestCase):
             goal(out_usd=[None])
 
 
+class ZeroSuccessLegacyCostTest(unittest.TestCase):
+    """A measured zero success rate prices the rung out instead of crashing.
+
+    Commit 10da5a3 preserves an explicit measured ``success=0.0`` instead of
+    rewriting it to 1.0. The legacy cost form divides the run bill by that
+    rate, so a rung that never answers used to raise ZeroDivisionError instead
+    of yielding a defined cost or a solver result. ADR 0048 prices a never
+    answering rung at infinity -- ineligible, never free.
+    """
+
+    def test_legacy_expected_is_infinite_for_a_never_answering_rung(self):
+        target = goal(success=[0.0])
+        # run = 2.0 and no request is ever answered: infinite USD per answered
+        # request, a defined cost, not a ZeroDivisionError.
+        self.assertEqual(target.expected(), [math.inf])
+
+    def test_legacy_objective_is_infinite_for_a_never_answering_rung(self):
+        target = goal(success=[0.0], quota=[2.0])
+        self.assertEqual(target.objective(), [math.inf])
+
+    def test_legacy_expected_unchanged_for_a_positive_success_rate(self):
+        target = goal(success=[0.01])
+        # 2.0 / 0.01 = 200.0: a measured rate still divides the bill.
+        self.assertEqual(target.expected(), [200.0])
+
+    def test_a_zero_success_rung_cannot_win_the_legacy_solve(self):
+        target = goal(
+            names=["never", "solid"],
+            in_usd=[0.0, 4.0], reason_usd=[0.0, 0.0], out_usd=[0.0, 4.0],
+            success=[0.0, 1.0], dims={"intel": [50.0, 50.0]},
+        )
+        # The zero-success rung is cheaper per attempt but never answers; the
+        # solve must return the answerable rung instead of raising.
+        self.assertEqual(optimize.choose(target), 1)
+
+
 @unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis is not installed")
 class SelfRetryPricingPropertyTest(unittest.TestCase):
     """The None marker, never price equality, decides self-retry pricing."""
