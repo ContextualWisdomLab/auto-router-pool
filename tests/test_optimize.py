@@ -9,6 +9,22 @@ try:
 except ImportError:  # pragma: no cover - the property suite is optional
     _HAS_HYPOTHESIS = False
 
+    def _identity_decorator(*args, **kwargs):
+        """Inert stand-ins so the class body evaluates; skipUnless skips it."""
+        return lambda f: f
+
+    class _NullStrategies:
+        """Any ``st.<constructor>(...)`` call answers with a dummy value."""
+
+        def __getattr__(self, name):
+            def _any_strategy(*args, **kwargs):
+                return None
+            return _any_strategy
+
+    settings = _identity_decorator
+    given = _identity_decorator
+    st = _NullStrategies()
+
 from auto_router_pool import assign, optimize
 
 

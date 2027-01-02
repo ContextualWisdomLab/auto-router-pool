@@ -846,7 +846,27 @@ class RolesTest(unittest.TestCase):
         # multiplier: the recomputed column prices a failing rung's retry at
         # the band it promotes to instead of keeping the stale markers.
         final = captured[-1]["budget"].escalation_usd
-        self.assertFalse(all(cell is None for cell in final), final)
+        # The whole column is pinned, not just "some cell is priced": each
+        # cell is the ungoverned (weight 1.0) run cost of the cheapest
+        # strictly-stronger rung -- budget/low promotes to budget/medium
+        # (0.0054), budget/max promotes past the budget ladder to astra/low
+        # (0.027), astra/low promotes to astra/medium (0.03) -- and only
+        # astra/max, the pool's top band with nothing strictly above it,
+        # keeps the None self-retry marker. A single non-None cell under an
+        # unbanned roster would also let a stale, partly-marked column pass.
+        expected = [
+            0.03, 0.036, 0.042, 0.048, None,           # astra: the top rung
+            0.027, 0.03, 0.03, 0.03, 0.036,            # sol
+            0.027, 0.03, 0.03, 0.03, 0.03,             # old
+            0.0054, 0.0084, 0.0144, 0.027,             # budget
+            0.03, 0.03, 0.036, 0.036,                  # opus
+        ]
+        self.assertEqual(len(final), len(expected), (final, expected))
+        for measured, wanted in zip(final, expected):
+            if wanted is None:
+                self.assertIsNone(measured)
+            else:
+                self.assertAlmostEqual(measured, wanted, places=9)
 
     def test_measured_zero_quota_stays_barred(self):
         """Infinite scarcity is a measured zero remainder, not missing

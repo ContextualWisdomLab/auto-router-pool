@@ -559,6 +559,9 @@ def classifier_prompt(published, fallback: str | None = None, failed: str | None
     ``failed`` is FRONTIER (the top text tier) and there is nothing above it,
     a ``hold`` instruction is added instead of the promotion clause.
     """
+    # ``published`` may be a one-shot generator: materialize it once so both
+    # the escalation check below and the prompt construction iterate it fully.
+    published = tuple(published)
     if failed is not None:
         if not escalation_path(published, failed):
             if failed == FRONTIER and FRONTIER in published:

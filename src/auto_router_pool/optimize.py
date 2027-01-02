@@ -168,7 +168,10 @@ class Goal:
                 # is never conflated with the marker.
                 values = values + [None] * (size - len(values))
             self.escalation_usd = values[:size]
-        success = [float(value) if value else 1.0 for value in self.success]
+        # A measured 0.0 success rate is evidence of failure, not absence
+        # of measurement: only a missing entry defaults to 1.0, so a
+        # rung the log showed never succeeding keeps its retry cost.
+        success = [1.0 if value is None else float(value) for value in self.success]
         if len(success) < size:
             success.extend([1.0] * (size - len(success)))
         self.success = success[:size]
